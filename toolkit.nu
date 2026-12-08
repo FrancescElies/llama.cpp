@@ -1,167 +1,176 @@
+# llama.cpp development toolkit (Linux)
 const ROOT = path self .
-const BACKENDS = [cpu vulkan sycl cuda openvino]
+const BACKENDS = {
+    cpu: 'CPU inference'
+    vulkan: 'Cross-vendor GPU acceleration'
+    sycl: 'Intel GPU via oneAPI'
+    cuda: 'NVIDIA GPU acceleration'
+    openvino: 'Intel CPU, GPU and NPU'
+}
 
-def backends [] { $BACKENDS }
+def backend-names [] {
+    $BACKENDS | transpose value description
+}
 
-# Execute a command inside the appropriate vendor environment.
-def --wrapped backend-exec [
-    backend: string
-    ...args: string
-] {
-    let setup = match $backend {
-        sycl => "/opt/intel/oneapi/setvars.sh"
-        openvino => (
-            $env.LLAMA_OPENVINO_ROOT?
-            | default "/opt/intel/openvino_2026.5"
-            | path join "setupvars.sh"
-        )
+def check-backend [backend: string] {
+    if $backend not-in ($BACKENDS | columns) {
+        error make {msg: $"Unknown backend: ($backend)"}
+    }
+}
+
+def build-dir [backend: string, debug: bool] {
+    check-backend $backend
+    let name = if $debug { $"($backend)-debug" } else { $backend }
+    $ROOT | path join build $name
+}
+
+def selection-file [] { $ROOT | path join build toolkit-selection.json }
+
+def selection [] {
+    let file = selection-file
+    let defaults = {backend: vulkan, device: CPU, debug: false}
+    if ($file | path exists) { $defaults | merge (open $file) } else { $defaults }
+}
+
+def vendor-script [backend: string] {
+    match $backend {
+        sycl => ($env.LLAMA_ONEAPI_SETUP? | default '/opt/intel/oneapi/setvars.sh')
+        openvino => ($env.LLAMA_OPENVINO_ROOT? | default '/opt/intel/openvino' | path expand | path join setupvars.sh)
         _ => null
     }
+}
 
-    if $setup != null {
-        if not ($setup | path exists) {
-            error make {msg: $"Missing environment: ($setup)"}
+def --wrapped backend-exec [backend: string, ...args: string] {
+    let script = vendor-script $backend
+    if $script != null {
+        if not ($script | path exists) {
+            error make {msg: $"Missing vendor setup script: ($script)"}
         }
-
-        ^bash -c '
-            setup_env() {
-                local script="$1"
-                shift
-                source "$script"
-            }
-            setup_env "$1" >&2 || exit $?
-            shift
-            exec "$@"
-        ' backend-env $setup ...$args
+        ^bash -c 'source "$1" >&2 || exit $?; shift; exec "$@"' toolkit $script ...$args
     } else {
         ^env ...$args
     }
+    if $env.LAST_EXIT_CODE != 0 {
+        error make {msg: $"Command failed for ($backend): ($args | str join ' ')"}
+    }
 }
 
-# Build llama.cpp into an independent backend directory.
+# List available toolkit commands.
+@example 'Show toolkit help' { toolkit }
+export def main [] {
+    print 'llama.cpp Development Toolkit'
+    print 'Usage: toolkit <command>'
+    scope commands | where name =~ '^toolkit ' | sort-by name | select name description
+}
+
+# Configure and compile an isolated backend build.
+@example 'Build OpenVINO' { toolkit build openvino }
 export def build [
-    backend: string@backends = "vulkan"
+    backend: string@backend-names = 'vulkan'
     --clean
+    --debug
     --jobs(-j): int
-    --update
+    --cmake: list<string> = []
 ] {
-    if $backend not-in $BACKENDS {
-        error make {msg: $"Unknown backend: ($backend)"}
-    }
-
-    let dir = $ROOT | path join "build" $backend
-    let jobs = $jobs | default (sys cpu | length)
-
-    if $jobs < 1 {
-        error make {msg: "--jobs must be positive"}
-    }
-
-    if $update {
-        ^git -C $ROOT pull --ff-only
-    }
-
-    if $clean and ($dir | path exists) {
-        rm -rf $dir
-    }
-
+    let dir = build-dir $backend $debug
+    let workers = $jobs | default (sys cpu | length)
+    if $workers < 1 { error make {msg: 'Jobs must be positive'} }
+    if not ($ROOT | path join CMakeLists.txt | path exists) { error make {msg: 'Place toolkit.nu in the llama.cpp repository root'} }
+    if $clean and ($dir | path exists) { rm -rf $dir }
+    let kind = if $debug { 'Debug' } else { 'Release' }
     let flags = [sycl vulkan cuda openvino] | each {|b|
-        let value = if $b == $backend { "ON" } else { "OFF" }
+        let value = if $b == $backend { 'ON' } else { 'OFF' }
         $"-DGGML_($b | str upcase)=($value)"
     }
-
-    let compiler = if $backend == "sycl" {
-        [
-            "-DCMAKE_C_COMPILER=icx"
-            "-DCMAKE_CXX_COMPILER=icpx"
-        ]
-    } else {
-        []
-    }
-
-    print $"Building ($backend) into ($dir)"
-
-    backend-exec $backend cmake -S $ROOT -B $dir -G Ninja -DCMAKE_BUILD_TYPE=Release ...$flags ...$compiler
-
-    backend-exec $backend cmake --build $dir --config Release --parallel $jobs
-
-    print $"Binaries: ($dir | path join 'bin')"
+    let compiler = if $backend == 'sycl' { ['-DCMAKE_C_COMPILER=icx' '-DCMAKE_CXX_COMPILER=icpx'] } else { [] }
+    backend-exec $backend cmake -S $ROOT -B $dir -G Ninja $"-DCMAKE_BUILD_TYPE=($kind)" ...$flags ...$compiler ...$cmake
+    backend-exec $backend cmake --build $dir --parallel ($workers | into string)
+    let commit = (^git -C $ROOT rev-parse HEAD | str trim)
+    {backend: $backend, configuration: $kind, commit: $commit, built_at: (date now | into string), flags: ($flags ++ $compiler ++ $cmake)} | save -f ($dir | path join toolkit-build.json)
+    print $"Binaries: ($dir | path join bin)"
 }
 
-# Build every backend independently.
-export def build-all [
-    --clean
-    --jobs(-j): int
-] {
-    for backend in $BACKENDS {
-        mut args = []
-
-        if $clean { $args = ($args | append "--clean") }
-        if $jobs != null {
-            $args = ($args | append ["--jobs" ($jobs | into string)])
-        }
-
-        ^nu -c $"use '($ROOT)/toolkit.nu' *; build ($backend) ($args | str join ' ')"
+# Build selected backends sequentially, stopping on failure.
+export def build-all [targets: list<string> = [cpu vulkan sycl cuda openvino], --clean, --debug, --jobs(-j): int] {
+    for backend in $targets { check-backend $backend }
+    for backend in $targets {
+        build $backend --clean=$clean --debug=$debug --jobs ($jobs | default (sys cpu | length))
     }
 }
 
-# List compiled backends.
+# List release/debug builds and the active selection.
 export def builds [] {
-    $BACKENDS | each {|backend|
-        let dir = $ROOT | path join "build" $backend "bin"
-
-        {
-            backend: $backend
-            built: ($dir | path join "llama-cli" | path exists)
-            path: $dir
+    let active = selection
+    $BACKENDS | columns | each {|backend|
+        [false true] | each {|debug|
+            let dir = build-dir $backend $debug
+            let meta = $dir | path join toolkit-build.json
+            let commit = if ($meta | path exists) { open $meta | get commit } else { null }
+            {backend: $backend, debug: $debug, built: ($dir | path join bin llama-cli | path exists), active: ($active.backend == $backend and $active.debug == $debug), commit: $commit, path: $dir}
         }
+    } | flatten
+}
+
+# Persist the selected build and OpenVINO device in this repository.
+export def use [backend: string@backend-names, --device: string = 'CPU', --debug] {
+    let dir = build-dir $backend $debug
+    if not ($dir | path join bin llama-cli | path exists) { error make {msg: $"Build ($backend) first"} }
+    mkdir ($ROOT | path join build)
+    {backend: $backend, device: ($device | str upcase), debug: $debug} | save -f (selection-file)
+    selection
+}
+
+# Show active backend configuration.
+export def status [] { selection }
+
+# Execute a llama.cpp binary from the selected build.
+export def --wrapped run [binary: string, ...args: string] {
+    if not ($binary =~ '^llama-[a-zA-Z0-9_-]+$') { error make {msg: 'Expected a llama-* binary name'} }
+    let active = selection
+    let exe = build-dir $active.backend $active.debug | path join bin $binary
+    if not ($exe | path exists) { error make {msg: $"Missing binary: ($exe)"} }
+    if $active.backend == 'openvino' {
+        let cache = $env.GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR? | default ($env.HOME | path join .cache llama.cpp openvino)
+        mkdir $cache
+        with-env {GGML_OPENVINO_DEVICE: $active.device, GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR: $cache} {
+            backend-exec $active.backend $exe ...$args
+        }
+    } else {
+        backend-exec $active.backend $exe ...$args
     }
 }
 
-# Install OpenVINO C++ runtime on Ubuntu x86_64.
+# List devices visible to the selected backend.
+export def devices [] { run llama-cli --list-devices }
+
+# Remove only the specified backend/configuration build.
+export def clean [backend: string@backend-names, --debug] {
+    let dir = build-dir $backend $debug
+    if ($dir | path exists) { rm -rf $dir }
+}
+
+# Update the shared repository without creating a merge commit.
+export def update [] {
+    ^git -C $ROOT pull --ff-only
+    if $env.LAST_EXIT_CODE != 0 { error make {msg: 'Git update failed'} }
+}
+
+# Report tools and vendor environment script availability.
+export def doctor [] {
+    let tools = [git cmake ninja bash gcc g++ nvcc vulkaninfo] | each {|name| {name: $name, found: (which $name | is-not-empty)} }
+    let vendors = [sycl openvino] | each {|backend|
+        let script = vendor-script $backend
+        {backend: $backend, script: $script, found: ($script | path exists)}
+    }
+    {tools: $tools, vendor_setup: $vendors, selection: (selection)}
+}
+
+# Install Ubuntu build prerequisites for OpenVINO (runtime installed separately).
 export def openvino-setup [] {
-    let dest = (
-        $env.LLAMA_OPENVINO_ROOT?
-        | default "/opt/intel/openvino_2026.5"
-        | path expand
-    )
-
-    let major = (
-        ^bash -c '. /etc/os-release; printf "%s" "${VERSION_ID%%.*}"'
-        | str trim
-    )
-
-    let distro = (
-        ^bash -c '. /etc/os-release; printf "%s" "$ID"'
-        | str trim
-    )
-
-    if $distro != "ubuntu" or $major not-in ["22" "24" "26"] or (^uname -m | str trim) != "x86_64" {
-        error make {msg: "Install OpenVINO manually on this platform"}
-    }
-
     ^sudo apt-get update
-
+    if $env.LAST_EXIT_CODE != 0 { error make {msg: 'apt update failed'} }
     ^sudo apt-get install -y build-essential libssl-dev libtbb12 cmake ninja-build python3-pip curl wget tar git ocl-icd-opencl-dev opencl-headers opencl-clhpp-headers intel-opencl-icd
-
-    if not ($dest | path join "setupvars.sh" | path exists) {
-        let version = "2026.5.0.23836.73088206582"
-        let url = $"https://storage.openvinotoolkit.org/repositories/openvino/packages/2026.5/linux/openvino_toolkit_ubuntu($major)_($version)_x86_64.tgz"
-
-        let tmp = mktemp -d
-        let archive = $tmp | path join "openvino.tgz"
-
-        ^curl -fL -o $archive $url
-        ^sudo mkdir -p $dest
-        ^sudo tar -xzf $archive -C $dest --strip-components=1
-
-        rm -rf $tmp
-    }
-
-    let deps = $dest | path join "install_dependencies" "install_openvino_dependencies.sh"
-
-    if ($deps | path exists) {
-        ^sudo -E bash $deps
-    }
-
-    print $"OpenVINO installed: ($dest)"
+    if $env.LAST_EXIT_CODE != 0 { error make {msg: 'apt install failed'} }
+    print 'Install OpenVINO Runtime 2026.5+ from the official archive; set LLAMA_OPENVINO_ROOT if needed.'
+    print 'https://docs.openvino.ai/2026/get-started/install-openvino/install-openvino-archive-linux.html'
 }
