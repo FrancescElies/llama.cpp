@@ -114,10 +114,9 @@ def backend-command [backend: string, args: list<string>, dry: bool = false] {
         ['env' $"ZES_ENABLE_SYSMAN=($env.ZES_ENABLE_SYSMAN? | default '1')" ]
     } else { ['env'] }
     if $script == null { return ($prefix ++ $args) }
-    if not $dry and not ($script | path exists) {
-        error make {msg: $"Missing vendor setup script: ($script)"}
+    if ($script | path exists) {
+        $prefix ++ ['bash' '-c' 'setup_vendor() { local script="$1"; shift; source "$script"; }; setup_vendor "$1" >&2 || exit $?; shift; exec "$@"' 'toolkit' $script] ++ $args
     }
-    $prefix ++ ['bash' '-c' 'setup_vendor() { local script="$1"; shift; source "$script"; }; setup_vendor "$1" >&2 || exit $?; shift; exec "$@"' 'toolkit' $script] ++ $args
 }
 
 # Print and execute a command. Do not execute anything in dry-run mode.
