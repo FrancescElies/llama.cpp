@@ -1,3 +1,4 @@
+
 # llama.cpp development toolkit (Linux)
 const ROOT = path self .
 const BACKENDS = {
@@ -18,9 +19,13 @@ def check-backend [backend: string] {
     }
 }
 
-def build-dir [backend: string, debug: bool] {
+def build-dir [backend: string, debug: bool, variant: string = ""] {
     check-backend $backend
-    let name = if $debug { $"($backend)-debug" } else { $backend }
+    if $variant != "" and not ($variant =~ '^[a-zA-Z0-9][a-zA-Z0-9_-]*$') {
+        error make {msg: 'Invalid variant name'}
+    }
+    let base = if $variant == "" { $backend } else { $"($backend)-($variant)" }
+    let name = if $debug { $"($base)-debug" } else { $base }
     $ROOT | path join build $name
 }
 
@@ -28,7 +33,7 @@ def selection-file [] { $ROOT | path join build toolkit-selection.json }
 
 def selection [] {
     let file = selection-file
-    let defaults = {backend: vulkan, device: CPU, debug: false}
+    let defaults = {backend: vulkan, device: CPU, debug: false, variant: ""}
     if ($file | path exists) { $defaults | merge (open $file) } else { $defaults }
 }
 
@@ -40,18 +45,36 @@ def vendor-script [backend: string] {
     }
 }
 
-def --wrapped backend-exec [backend: string, ...args: string] {
+# Construct an external argv without interpolating user arguments into Bash.
+def backend-command [backend: string, args: list<string>, dry: bool = false] {
     let script = vendor-script $backend
-    if $script != null {
-        if not ($script | path exists) {
-            error make {msg: $"Missing vendor setup script: ($script)"}
-        }
-        ^bash -c 'source "$1" >&2 || exit $?; shift; exec "$@"' toolkit $script ...$args
-    } else {
-        ^env ...$args
+    let prefix = if $backend == 'sycl' {
+        ['env' $"ZES_ENABLE_SYSMAN=($env.ZES_ENABLE_SYSMAN? | default '1')" ]
+    } else { ['env'] }
+    if $script == null { return ($prefix ++ $args) }
+    if not $dry and not ($script | path exists) {
+        error make {msg: $"Missing vendor setup script: ($script)"}
     }
+    $prefix ++ ['bash' '-c' 'setup_vendor() { local script="$1"; shift; source "$script"; }; setup_vendor "$1" >&2 || exit $?; shift; exec "$@"' 'toolkit' $script] ++ $args
+}
+
+# Print and execute a command. Do not execute anything in dry-run mode.
+def step [argv: list<string>, dry: bool = false] {
+    print -e $"(ansi cyan)($argv | to json -r)(ansi reset)"
+    if $dry { return }
+    let exe = $argv.0
+    ^$exe ...($argv | skip 1)
     if $env.LAST_EXIT_CODE != 0 {
-        error make {msg: $"Command failed for ($backend): ($args | str join ' ')"}
+        error make {msg: $"Command failed: ($exe), exit ($env.LAST_EXIT_CODE)"}
+    }
+}
+
+def --wrapped backend-exec [backend: string, ...args: string] {
+    let argv = backend-command $backend $args
+    let exe = $argv.0
+    ^$exe ...($argv | skip 1)
+    if $env.LAST_EXIT_CODE != 0 {
+        error make {msg: $"Command failed for ($backend): ($env.LAST_EXIT_CODE)"}
     }
 }
 
@@ -71,52 +94,89 @@ export def build [
     --debug
     --jobs(-j): int
     --cmake: list<string> = []
+    --dry-run
+    --variant: string = ''
+    --f32
+    --no-dnn
+    --no-xmx
+    --arch: string
 ] {
-    let dir = build-dir $backend $debug
+    if $backend != 'sycl' and ($f32 or $no_dnn or $no_xmx or $arch != null) {
+        error make {msg: 'SYCL options require the sycl backend'}
+    }
+    let variant = if $variant != '' { $variant } else {
+        let parts = ([(if $f32 { 'f32' } else { '' }) (if $no_dnn { 'no-dnn' } else { '' }) (if $no_xmx { 'no-xmx' } else { '' }) ($arch | default '')] | where $it != '')
+        $parts | str join '-'
+    }
+    let dir = build-dir $backend $debug $variant
     let workers = $jobs | default (sys cpu | length)
     if $workers < 1 { error make {msg: 'Jobs must be positive'} }
     if not ($ROOT | path join CMakeLists.txt | path exists) { error make {msg: 'Place toolkit.nu in the llama.cpp repository root'} }
-    if $clean and ($dir | path exists) { rm -rf $dir }
+    if $clean { step ['rm' '-rf' '--' $dir] $dry_run }
+    let cache = $dir | path join CMakeCache.txt
+    if not $clean and ($cache | path exists) {
+        let text = open --raw $cache
+        if ($text | str contains 'CMAKE_GENERATOR:INTERNAL=') and not ($text | str contains 'CMAKE_GENERATOR:INTERNAL=Ninja') {
+            error make {msg: 'CMake generator mismatch; use --clean'}
+        }
+        if $backend == 'sycl' and not ($text | lines | any {|l| ($l | str starts-with 'CMAKE_CXX_COMPILER:') and ($l | str contains 'icpx') }) {
+            error make {msg: 'SYCL compiler cache mismatch; use --clean'}
+        }
+    }
     let kind = if $debug { 'Debug' } else { 'Release' }
     let flags = [sycl vulkan cuda openvino] | each {|b|
         let value = if $b == $backend { 'ON' } else { 'OFF' }
         $"-DGGML_($b | str upcase)=($value)"
     }
     let compiler = if $backend == 'sycl' { ['-DCMAKE_C_COMPILER=icx' '-DCMAKE_CXX_COMPILER=icpx'] } else { [] }
-    backend-exec $backend cmake -S $ROOT -B $dir -G Ninja $"-DCMAKE_BUILD_TYPE=($kind)" ...$flags ...$compiler ...$cmake
-    backend-exec $backend cmake --build $dir --parallel ($workers | into string)
+    let sycl_flags = if $backend == 'sycl' {
+        [
+            $"-DGGML_SYCL_F16=(if $f32 { 'OFF' } else { 'ON' })"
+            $"-DGGML_SYCL_DNN=(if $no_dnn { 'OFF' } else { 'ON' })"
+            $"-DGGML_SYCL_SUPPORT_XMX=(if $no_xmx { 'OFF' } else { 'ON' })"
+            $"-DGGML_SYCL_DEVICE_ARCH=($arch | default '')"
+        ]
+    } else { [] }
+    let all_flags = $flags ++ $compiler ++ $sycl_flags ++ $cmake
+    step (backend-command $backend (['cmake' '-S' $ROOT '-B' $dir '-G' 'Ninja' $"-DCMAKE_BUILD_TYPE=($kind)"] ++ $all_flags) $dry_run) $dry_run
+    step (backend-command $backend ['cmake' '--build' $dir '--parallel' ($workers | into string)] $dry_run) $dry_run
+    if $dry_run { return }
     let commit = (^git -C $ROOT rev-parse HEAD | str trim)
-    {backend: $backend, configuration: $kind, commit: $commit, built_at: (date now | into string), flags: ($flags ++ $compiler ++ $cmake)} | save -f ($dir | path join toolkit-build.json)
+    {backend: $backend, variant: $variant, configuration: $kind, commit: $commit, built_at: (date now | into string), flags: $all_flags} | save -f ($dir | path join toolkit-build.json)
     print $"Binaries: ($dir | path join bin)"
 }
 
 # Build selected backends sequentially, stopping on failure.
-export def build-all [targets: list<string> = [cpu vulkan sycl cuda openvino], --clean, --debug, --jobs(-j): int] {
+export def build-all [targets: list<string> = [cpu vulkan sycl cuda openvino], --clean, --debug, --jobs(-j): int, --dry-run] {
     for backend in $targets { check-backend $backend }
     for backend in $targets {
-        build $backend --clean=$clean --debug=$debug --jobs ($jobs | default (sys cpu | length))
+        build $backend --clean=$clean --debug=$debug --dry-run=$dry_run --jobs ($jobs | default (sys cpu | length))
     }
 }
 
 # List release/debug builds and the active selection.
 export def builds [] {
     let active = selection
-    $BACKENDS | columns | each {|backend|
-        [false true] | each {|debug|
-            let dir = build-dir $backend $debug
-            let meta = $dir | path join toolkit-build.json
-            let commit = if ($meta | path exists) { open $meta | get commit } else { null }
-            {backend: $backend, debug: $debug, built: ($dir | path join bin llama-cli | path exists), active: ($active.backend == $backend and $active.debug == $debug), commit: $commit, path: $dir}
-        }
-    } | flatten
+    let root = $ROOT | path join build
+    if not ($root | path exists) { return [] }
+    ls $root | where type == dir | each {|row|
+        let dir = $row.name
+        let meta = $dir | path join toolkit-build.json
+        if ($meta | path exists) {
+            let m = open $meta
+            $m | merge {built: ($dir | path join bin llama-cli | path exists), active: ($dir == (build-dir $active.backend $active.debug $active.variant)), path: $dir}
+        } else { null }
+    } | compact
 }
 
 # Persist the selected build and OpenVINO device in this repository.
-export def select-backend [backend: string@backend-names, --device: string = 'CPU', --debug] {
-    let dir = build-dir $backend $debug
-    if not ($dir | path join bin llama-cli | path exists) { error make {msg: $"Build ($backend) first"} }
+export def activate [backend: string@backend-names, --device: string = 'CPU', --debug, --variant: string = ''] {
+    let dir = build-dir $backend $debug $variant
+    if not ($dir | path join bin llama-cli | path exists) { error make {msg: $"Missing build: ($dir)"} }
+    let device = $device | str upcase
+    if $backend == 'openvino' and not ($device =~ '^(CPU|NPU|GPU(\.[0-9]+)?)$') { error make {msg: 'Expected CPU, GPU, GPU.N or NPU'} }
     mkdir ($ROOT | path join build)
-    {backend: $backend, device: ($device | str upcase), debug: $debug} | save -f (selection-file)
+    {backend: $backend, device: $device, debug: $debug, variant: $variant} | save -f (selection-file)
     selection
 }
 
@@ -124,10 +184,10 @@ export def select-backend [backend: string@backend-names, --device: string = 'CP
 export def status [] { selection }
 
 # Execute a llama.cpp binary from the selected build.
-export def --wrapped run-with [binary: string, ...args: string] {
+export def --wrapped launch [binary: string, ...args: string] {
     if not ($binary =~ '^llama-[a-zA-Z0-9_-]+$') { error make {msg: 'Expected a llama-* binary name'} }
     let active = selection
-    let exe = build-dir $active.backend $active.debug | path join bin $binary
+    let exe = build-dir $active.backend $active.debug $active.variant | path join bin $binary
     if not ($exe | path exists) { error make {msg: $"Missing binary: ($exe)"} }
     if $active.backend == 'openvino' {
         let cache = $env.GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR? | default ($env.HOME | path join .cache llama.cpp openvino)
@@ -141,36 +201,115 @@ export def --wrapped run-with [binary: string, ...args: string] {
 }
 
 # List devices visible to the selected backend.
-export def devices [] { exec llama-cli --list-devices }
+export def devices [] { launch llama-cli --list-devices }
 
 # Remove only the specified backend/configuration build.
-export def clean [backend: string@backend-names, --debug] {
-    let dir = build-dir $backend $debug
-    if ($dir | path exists) { rm -rf $dir }
+export def clean [backend: string@backend-names, --debug, --variant: string = '', --dry-run] {
+    let dir = build-dir $backend $debug $variant
+    step ['rm' '-rf' '--' $dir] $dry_run
 }
 
 # Update the shared repository without creating a merge commit.
-export def update [] {
-    ^git -C $ROOT pull --ff-only
-    if $env.LAST_EXIT_CODE != 0 { error make {msg: 'Git update failed'} }
+export def update [--dry-run] {
+    step ['git' '-C' $ROOT 'pull' '--ff-only'] $dry_run
 }
 
-# Report tools and vendor environment script availability.
-export def doctor [] {
-    let tools = [git cmake ninja bash gcc g++ nvcc vulkaninfo] | each {|name| {name: $name, found: (which $name | is-not-empty)} }
-    let vendors = [sycl openvino] | each {|backend|
-        let script = vendor-script $backend
-        {backend: $backend, script: $script, found: ($script | path exists)}
+# Report tools, hardware nodes, permissions and vendor runtime visibility.
+export def doctor [backend?: string@backend-names] {
+    let tools = [git cmake ninja bash gcc g++ nvcc vulkaninfo clinfo ldd] | each {|name| {name: $name, found: (which $name | is-not-empty)} }
+    print $tools
+    let groups = (^id -nG | str trim | split row ' ')
+    print {render_group: ('render' in $groups), video_group: ('video' in $groups), gpu_nodes: (glob '/dev/dri/renderD*'), npu_nodes: (glob '/dev/accel/*')}
+    let targets = if $backend == null { $BACKENDS | columns } else { [$backend] }
+    for b in $targets {
+        print $"--- ($b) ---"
+        let script = vendor-script $b
+        if $script != null and not ($script | path exists) { print $"Missing: ($script)"; continue }
+        match $b {
+            sycl => { try { backend-exec sycl icpx --version }; try { backend-exec sycl sycl-ls } }
+            vulkan => { try { ^vulkaninfo --summary } }
+            cuda => { try { ^nvidia-smi } }
+            _ => {}
+        }
+        let exe = build-dir $b false | path join bin llama-cli
+        if ($exe | path exists) {
+            try { backend-exec $b ldd $exe }
+            try { backend-exec $b $exe --list-devices }
+        }
     }
-    {tools: $tools, vendor_setup: $vendors, selection: (selection)}
 }
 
-# Install Ubuntu build prerequisites for OpenVINO (runtime installed separately).
-export def openvino-setup [] {
-    ^sudo apt-get update
-    if $env.LAST_EXIT_CODE != 0 { error make {msg: 'apt update failed'} }
-    ^sudo apt-get install -y build-essential libssl-dev libtbb12 cmake ninja-build python3-pip curl wget tar git ocl-icd-opencl-dev opencl-headers opencl-clhpp-headers intel-opencl-icd
-    if $env.LAST_EXIT_CODE != 0 { error make {msg: 'apt install failed'} }
-    print 'Install OpenVINO Runtime 2026.5+ from the official archive; set LLAMA_OPENVINO_ROOT if needed.'
-    print 'https://docs.openvino.ai/2026/get-started/install-openvino/install-openvino-archive-linux.html'
+# Install Ubuntu development dependencies. Drivers and CUDA/OpenVINO SDKs are separate.
+export def deps [backend: string@backend-names, --dry-run, --no-dnn, --gpu-groups] {
+    check-backend $backend
+    let common = [build-essential cmake ninja-build git curl gpg pkg-config libssl-dev]
+    let extra = match $backend {
+        sycl => [clinfo]
+        vulkan => [libvulkan-dev vulkan-tools glslc spirv-headers]
+        openvino => [libtbb12 python3-pip wget tar ocl-icd-opencl-dev opencl-headers opencl-clhpp-headers intel-opencl-icd]
+        _ => []
+    }
+    step ['sudo' 'apt-get' 'update'] $dry_run
+    step (['sudo' 'apt-get' 'install' '-y'] ++ $common ++ $extra) $dry_run
+    if $backend == 'sycl' {
+        step ['bash' '-o' 'pipefail' '-c' 'curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | gpg --dearmor | sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg >/dev/null'] $dry_run
+        step ['bash' '-o' 'pipefail' '-c' 'echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" | sudo tee /etc/apt/sources.list.d/oneAPI.list >/dev/null'] $dry_run
+        step ['sudo' 'apt-get' 'update'] $dry_run
+        let packages = [intel-oneapi-compiler-dpcpp-cpp intel-oneapi-mkl-devel intel-oneapi-dpl-devel]
+        let selected_packages = if $no_dnn { $packages } else { $packages | append intel-oneapi-dnnl-devel }
+        step (['sudo' 'apt-get' 'install' '-y'] ++ $selected_packages) $dry_run
+    }
+    if $gpu_groups { step ['sudo' 'usermod' '-aG' 'render,video' (^id -un | str trim)] $dry_run }
+    if $backend == 'openvino' { print 'Install OpenVINO Runtime 2026.5+ separately and set LLAMA_OPENVINO_ROOT.' }
+    if $backend == 'cuda' { print 'Install the NVIDIA CUDA toolkit and driver separately.' }
+    if $gpu_groups { print 'Log out and back in to apply group changes.' }
+}
+
+# Compatibility helper for OpenVINO build prerequisites.
+export def openvino-setup [--dry-run] { deps openvino --dry-run=$dry_run }
+
+# Compare identical prompt/decode tests across builds; failed tests remain in the output.
+export def bench [
+    model: path
+    --backends: list<string> = [cpu vulkan sycl cuda openvino]
+    --devices: list<string> = [CPU GPU NPU]
+    --prompt: int = 512
+    --gen: int = 128
+    --repeats: int = 3
+    --ngl: int = 99
+    --variant: string = ''
+    --out: path
+] {
+    let model = $model | path expand
+    if not ($model | path exists) { error make {msg: 'Model not found'} }
+    if $prompt < 1 or $gen < 1 or $repeats < 1 { error make {msg: 'Benchmark counts must be positive'} }
+    mut results = []
+    for b in $backends {
+        check-backend $b
+        let exe = build-dir $b false $variant | path join bin llama-bench
+        let targets = if $b == 'openvino' { $devices } else { ['default'] }
+        for d in $targets {
+            let layers = if $b == 'cpu' { 0 } else { $ngl }
+            let base = {backend: $b, device: $d, variant: $variant}
+            print -e $"Benchmarking ($b)/($d)"
+            let row = try {
+                if not ($exe | path exists) { error make {msg: $"Missing: ($exe)"} }
+                let args = [$exe '-m' $model '-p' ($prompt | into string) '-n' ($gen | into string) '-r' ($repeats | into string) '-ngl' ($layers | into string) '-o' 'json']
+                let argv = backend-command $b $args
+                let cmd = $argv.0
+                let r = if $b == 'openvino' {
+                    with-env {GGML_OPENVINO_DEVICE: $d} { ^$cmd ...($argv | skip 1) | complete }
+                } else { ^$cmd ...($argv | skip 1) | complete }
+                if $r.exit_code != 0 { error make {msg: ($r.stderr | str trim)} }
+                let data = $r.stdout | from json
+                let pp = $data | where n_prompt > 0 and n_gen == 0 | get avg_ts | first
+                let tg = $data | where n_gen > 0 and n_prompt == 0 | get avg_ts | first
+                $base | merge {prompt_tps: $pp, generation_tps: $tg, status: 'ok', error: null}
+            } catch {|e| $base | merge {prompt_tps: null, generation_tps: null, status: 'failed', error: $e.msg} }
+            $results = $results | append $row
+        }
+    }
+    let ranked = $results | sort-by generation_tps --reverse
+    if $out != null { $ranked | save -f $out }
+    $ranked
 }
