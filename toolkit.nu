@@ -114,8 +114,9 @@ def backend-command [backend: string, args: list<string>, dry: bool = false] {
         ['env' $"ZES_ENABLE_SYSMAN=($env.ZES_ENABLE_SYSMAN? | default '1')" ]
     } else { ['env'] }
     if $script == null { return ($prefix ++ $args) }
-    if ($script | path exists) {
-        $prefix ++ ['bash' '-c' 'setup_vendor() { local script="$1"; shift; source "$script"; }; setup_vendor "$1" >&2 || exit $?; shift; exec "$@"' 'toolkit' $script] ++ $args
+    if not $dry {
+        # Attempt setup; skip on failure rather than erroring out
+        $prefix ++ ['bash' '-c' 'setup_vendor() { local script="$1"; shift; source "$script" 2>/dev/null || exit $?; shift; exec "$@"' 'toolkit' $script] ++ $args
     }
 }
 
