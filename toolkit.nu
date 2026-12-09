@@ -1,4 +1,3 @@
-
 # llama.cpp development toolkit (Linux)
 const ROOT = path self .
 const BACKENDS = {
@@ -33,7 +32,7 @@ def selection-file [] { $ROOT | path join build toolkit-selection.json }
 
 def selection [] {
     let file = selection-file
-    let defaults = {backend: vulkan, device: CPU, debug: false, variant: ""}
+    let defaults = {backend: vulkan, device: CPU, debug: false, variant: "", profile: default}
     if ($file | path exists) { $defaults | merge (open $file) } else { $defaults }
 }
 
@@ -43,6 +42,69 @@ def vendor-script [backend: string] {
         openvino => ($env.LLAMA_OPENVINO_ROOT? | default '/opt/intel/openvino' | path expand | path join setupvars.sh)
         _ => null
     }
+}
+
+# OpenVINO runtime settings are independent of the compiled backend.
+const OV_PROFILES = [default balanced low-memory long-context accuracy profiling]
+def ov-profiles [] { $OV_PROFILES }
+
+def ov-device [device: string] {
+    let d = $device | str upcase
+    if not ($d =~ '^(CPU|NPU|GPU(\.[0-9]+)?|GPU\.[0-9]+(,GPU\.[0-9]+)+)$') {
+        error make {msg: 'Expected CPU, NPU, GPU, GPU.N or comma-separated numbered GPUs'}
+    }
+    $d
+}
+
+def ov-settings [device: string, profile: string] {
+    let d = ov-device $device
+    if $profile not-in $OV_PROFILES { error make {msg: $"Unknown OpenVINO profile: ($profile)"} }
+    let gpu = $d | str starts-with GPU
+    let settings = match $profile {
+        'low-memory' => {
+            if $d == 'NPU' { {GGML_OPENVINO_NPU_HOST_GATHER: '1'} } else if $gpu {
+                {GGML_OPENVINO_REQUANT_KQUANT: 'q4_asym64_all'}
+            } else { {GGML_OPENVINO_REQUANT_KQUANT: 'q4_sym128'} }
+        }
+        'long-context' => {
+            if $gpu { {GGML_OPENVINO_ROPE_SINCOS: 'device_f32'} } else { error make {msg: 'long-context profile requires GPU'} }
+        }
+        accuracy => {
+            if $d == 'NPU' { error make {msg: 'accuracy profile requires CPU or GPU'} }
+            {GGML_OPENVINO_EXACT_ZERO_POINT: '1'}
+        }
+        profiling => { {GGML_OPENVINO_PROFILING: '1'} }
+        _ => {}
+    }
+    # Explicit environment overrides win over profile settings, except selected device.
+    let overrides = $env | transpose key value | where {|r| $r.key | str starts-with 'GGML_OPENVINO_'} | reduce -f {} {|r, acc| $acc | upsert $r.key $r.value }
+    $settings | merge $overrides | upsert GGML_OPENVINO_DEVICE $d
+}
+
+def ov-cache [] {
+    $env.GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR? | default ($env.HOME | path join .cache llama.cpp openvino)
+}
+
+# Add defaults only when the caller did not specify the relevant option.
+def has-option [args: list<string>, names: list<string>] {
+    $args | any {|arg| $names | any {|name| $arg == $name or ($arg | str starts-with $"($name)=") } }
+}
+
+def ov-launch-args [binary: string, args: list<string>, device: string, profile: string] {
+    mut defaults = []
+    if $device == 'NPU' and $profile != 'default' and $binary in [llama-cli llama-server llama-completion] {
+        if not (has-option $args ['-c' '--ctx-size']) { $defaults = $defaults ++ ['-c' '512'] }
+        if not (has-option $args ['-ub' '--ubatch-size']) { $defaults = $defaults ++ ['-ub' '256'] }
+        if not (has-option $args ['-fa' '--flash-attn']) { $defaults = $defaults ++ ['-fa' 'on'] }
+        if $binary == 'llama-server' and not (has-option $args ['-np' '--parallel']) { $defaults = $defaults ++ ['-np' '1'] }
+    }
+    if ($device | str contains ',') and not (has-option $args ['-sm' '--split-mode']) { $defaults = $defaults ++ ['-sm' 'layer'] }
+    $defaults ++ $args
+}
+
+# Display proposed environment and profile settings without loading a model.
+export def openvino-profile [device: string = 'NPU', profile: string@ov-profiles = 'balanced'] {
+    ov-settings $device $profile
 }
 
 # Construct an external argv without interpolating user arguments into Bash.
@@ -170,13 +232,13 @@ export def builds [] {
 }
 
 # Persist the selected build and OpenVINO device in this repository.
-export def activate [backend: string@backend-names, --device: string = 'CPU', --debug, --variant: string = ''] {
+export def activate [backend: string@backend-names, --device: string = 'CPU', --debug, --variant: string = '', --profile: string@ov-profiles = 'balanced'] {
     let dir = build-dir $backend $debug $variant
     if not ($dir | path join bin llama-cli | path exists) { error make {msg: $"Missing build: ($dir)"} }
     let device = $device | str upcase
-    if $backend == 'openvino' and not ($device =~ '^(CPU|NPU|GPU(\.[0-9]+)?)$') { error make {msg: 'Expected CPU, GPU, GPU.N or NPU'} }
+    if $backend == 'openvino' { ov-settings $device $profile | ignore }
     mkdir ($ROOT | path join build)
-    {backend: $backend, device: $device, debug: $debug, variant: $variant} | save -f (selection-file)
+    {backend: $backend, device: $device, debug: $debug, variant: $variant, profile: $profile} | save -f (selection-file)
     selection
 }
 
@@ -190,18 +252,24 @@ export def --wrapped launch [binary: string, ...args: string] {
     let exe = build-dir $active.backend $active.debug $active.variant | path join bin $binary
     if not ($exe | path exists) { error make {msg: $"Missing binary: ($exe)"} }
     if $active.backend == 'openvino' {
-        let cache = $env.GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR? | default ($env.HOME | path join .cache llama.cpp openvino)
+        let cache = ov-cache
         mkdir $cache
-        with-env {GGML_OPENVINO_DEVICE: $active.device, GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR: $cache} {
-            backend-exec $active.backend $exe ...$args
-        }
+        let settings = ov-settings $active.device $active.profile | upsert GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR $cache
+        let actual = ov-launch-args $binary $args $active.device $active.profile
+        with-env $settings { backend-exec $active.backend $exe ...$actual }
     } else {
         backend-exec $active.backend $exe ...$args
     }
 }
 
 # List devices visible to the selected backend.
-export def devices [] { launch llama-cli --list-devices }
+export def devices [] {
+    let active = selection
+    let exe = build-dir $active.backend $active.debug $active.variant | path join bin llama-cli
+    if $active.backend == 'openvino' {
+        with-env {GGML_OPENVINO_DEVICE: $active.device} { backend-exec openvino $exe --list-devices }
+    } else { backend-exec $active.backend $exe --list-devices }
+}
 
 # Remove only the specified backend/configuration build.
 export def clean [backend: string@backend-names, --debug, --variant: string = '', --dry-run] {
@@ -229,6 +297,7 @@ export def doctor [backend?: string@backend-names] {
             sycl => { try { backend-exec sycl icpx --version }; try { backend-exec sycl sycl-ls } }
             vulkan => { try { ^vulkaninfo --summary } }
             cuda => { try { ^nvidia-smi } }
+            openvino => { try { backend-exec openvino bash -c 'printf "OpenVINO_DIR=%s\n" "$OpenVINO_DIR"; test -n "$OpenVINO_DIR"' } }
             _ => {}
         }
         let exe = build-dir $b false | path join bin llama-cli
@@ -266,7 +335,29 @@ export def deps [backend: string@backend-names, --dry-run, --no-dnn, --gpu-group
 }
 
 # Compatibility helper for OpenVINO build prerequisites.
-export def openvino-setup [--dry-run] { deps openvino --dry-run=$dry_run }
+export def openvino-setup [--dry-run, --archive: path, --url: string] {
+    let dest = $env.LLAMA_OPENVINO_ROOT? | default '/opt/intel/openvino' | path expand
+    deps openvino --dry-run=$dry_run
+    if ($dest | path join setupvars.sh | path exists) {
+        print $"Existing runtime: ($dest); verify version is at least 2026.5"
+        return
+    }
+    if $archive == null and $url == null {
+        print 'Supply --archive /path/to/openvino.tgz or --url <official runtime archive URL> (2026.5+).'
+        return
+    }
+    if $archive != null and $url != null { error make {msg: 'Choose --archive or --url, not both'} }
+    if $dry_run { print $"Would extract runtime into ($dest)"; return }
+    let tmp = mktemp -d
+    let file = if $archive != null { $archive | path expand } else { $tmp | path join openvino.tgz }
+    if $url != null { step ['curl' '-fL' '-o' $file $url] }
+    if not ($file | path exists) { error make {msg: 'Archive not found'} }
+    step ['sudo' 'mkdir' '-p' $dest]
+    step ['sudo' 'tar' '-xzf' $file '-C' $dest '--strip-components=1']
+    rm -rf $tmp
+    if not ($dest | path join setupvars.sh | path exists) { error make {msg: 'Archive does not contain expected setupvars.sh'} }
+    print $"Runtime installed: ($dest). GPU/NPU drivers remain separate."
+}
 
 # Compare identical prompt/decode tests across builds; failed tests remain in the output.
 export def bench [
@@ -279,10 +370,15 @@ export def bench [
     --ngl: int = 99
     --variant: string = ''
     --out: path
+    --profile: string@ov-profiles = 'balanced'
+    --cache: string = 'warm'
+    --ub: int = 256
 ] {
     let model = $model | path expand
     if not ($model | path exists) { error make {msg: 'Model not found'} }
     if $prompt < 1 or $gen < 1 or $repeats < 1 { error make {msg: 'Benchmark counts must be positive'} }
+    if $cache not-in [cold warm off] { error make {msg: 'Cache must be cold, warm or off'} }
+    if $ub < 1 { error make {msg: 'Ubatch must be positive'} }
     mut results = []
     for b in $backends {
         check-backend $b
@@ -290,22 +386,31 @@ export def bench [
         let targets = if $b == 'openvino' { $devices } else { ['default'] }
         for d in $targets {
             let layers = if $b == 'cpu' { 0 } else { $ngl }
-            let base = {backend: $b, device: $d, variant: $variant}
+            let base = {backend: $b, device: $d, variant: $variant, profile: (if $b == "openvino" { $profile } else { "default" }), cache: (if $b == "openvino" { $cache } else { "n/a" })}
             print -e $"Benchmarking ($b)/($d)"
             let row = try {
                 if not ($exe | path exists) { error make {msg: $"Missing: ($exe)"} }
-                let args = [$exe '-m' $model '-p' ($prompt | into string) '-n' ($gen | into string) '-r' ($repeats | into string) '-ngl' ($layers | into string) '-o' 'json']
+                let args = [$exe '-m' $model '-p' ($prompt | into string) '-n' ($gen | into string) '-r' ($repeats | into string) '-ngl' ($layers | into string) '-ub' ($ub | into string) '-o' 'json']
+                let args = if $b == 'openvino' and ($d | str contains ',') { $args ++ ['-sm' 'layer'] } else { $args }
                 let argv = backend-command $b $args
                 let cmd = $argv.0
+                let t0 = date now
                 let r = if $b == 'openvino' {
-                    with-env {GGML_OPENVINO_DEVICE: $d} { ^$cmd ...($argv | skip 1) | complete }
+                    # Cold tests get a fresh isolated cache; never delete the user's cache.
+                    let folder = if $cache == 'cold' { mktemp -d } else if $cache == 'warm' { ov-cache } else { '' }
+                    if $folder != '' { mkdir $folder }
+                    let settings = ov-settings $d $profile | upsert GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR $folder
+                    let result = with-env $settings { ^$cmd ...($argv | skip 1) | complete }
+                    if $cache == 'cold' { rm -rf $folder }
+                    $result
                 } else { ^$cmd ...($argv | skip 1) | complete }
+                let elapsed = (date now) - $t0
                 if $r.exit_code != 0 { error make {msg: ($r.stderr | str trim)} }
                 let data = $r.stdout | from json
                 let pp = $data | where n_prompt > 0 and n_gen == 0 | get avg_ts | first
                 let tg = $data | where n_gen > 0 and n_prompt == 0 | get avg_ts | first
-                $base | merge {prompt_tps: $pp, generation_tps: $tg, status: 'ok', error: null}
-            } catch {|e| $base | merge {prompt_tps: null, generation_tps: null, status: 'failed', error: $e.msg} }
+                $base | merge {prompt_tps: $pp, generation_tps: $tg, elapsed: ($elapsed | into string), status: 'ok', error: null}
+            } catch {|e| $base | merge {prompt_tps: null, generation_tps: null, elapsed: null, status: 'failed', error: $e.msg} }
             $results = $results | append $row
         }
     }
