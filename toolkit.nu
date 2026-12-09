@@ -112,7 +112,7 @@ export def builds [] {
 }
 
 # Persist the selected build and OpenVINO device in this repository.
-export def use [backend: string@backend-names, --device: string = 'CPU', --debug] {
+export def select-backend [backend: string@backend-names, --device: string = 'CPU', --debug] {
     let dir = build-dir $backend $debug
     if not ($dir | path join bin llama-cli | path exists) { error make {msg: $"Build ($backend) first"} }
     mkdir ($ROOT | path join build)
@@ -124,7 +124,7 @@ export def use [backend: string@backend-names, --device: string = 'CPU', --debug
 export def status [] { selection }
 
 # Execute a llama.cpp binary from the selected build.
-export def --wrapped run [binary: string, ...args: string] {
+export def --wrapped run-with [binary: string, ...args: string] {
     if not ($binary =~ '^llama-[a-zA-Z0-9_-]+$') { error make {msg: 'Expected a llama-* binary name'} }
     let active = selection
     let exe = build-dir $active.backend $active.debug | path join bin $binary
@@ -141,7 +141,7 @@ export def --wrapped run [binary: string, ...args: string] {
 }
 
 # List devices visible to the selected backend.
-export def devices [] { run llama-cli --list-devices }
+export def devices [] { exec llama-cli --list-devices }
 
 # Remove only the specified backend/configuration build.
 export def clean [backend: string@backend-names, --debug] {
