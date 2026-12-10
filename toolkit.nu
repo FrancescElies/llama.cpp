@@ -36,10 +36,86 @@ def selection [] {
     if ($file | path exists) { $defaults | merge (open $file) } else { $defaults }
 }
 
+# Minimum supported runtime; the download is pinned to the upstream CI version.
+const OV_RELEASE = '2026.5.0.23836.73088206582'
+
+# Detect the actual installed OpenVINO CMake package version.
+def ov-version [script: string] {
+    if not ($script | path exists) { return null }
+
+    # Bash is only needed to load Intel's environment.
+    let r = (^bash -c '
+        unset OpenVINO_DIR
+        source "$1" >&2 || exit 1
+        printf "%s" "$OpenVINO_DIR"
+    ' toolkit $script | complete)
+
+    if $r.exit_code != 0 { return null }
+
+    let dir = $r.stdout | str trim
+    if ($dir | is-empty) { return null }
+
+    let file = $dir | path join "OpenVINOConfig-version.cmake"
+    if not ($file | path exists) { return null }
+
+    let versions = (
+        open --raw $file
+        | parse --regex 'set\(PACKAGE_VERSION_(?<key>MAJOR|MINOR|PATCH)\s+"?(?<value>\d+)"?\s*\)'
+        | transpose -r -d
+    )
+
+    if not ([MAJOR MINOR PATCH] | all {|k| $k in ($versions | columns) }) {
+        return null
+    }
+
+    $"($versions.MAJOR).($versions.MINOR).($versions.PATCH)"
+}
+
+def ov-compatible [version: any] {
+    if $version == null { return false }
+    let parts = $version | split row '.' | each {|x| $x | into int }
+    ($parts.0 > 2026) or ($parts.0 == 2026 and $parts.1 >= 5)
+}
+
+def ov-discover [] {
+    let explicit = $env.LLAMA_OPENVINO_ROOT? | default ''
+    let preferred = if $explicit == '' { [] } else { [($explicit | path expand | path join setupvars.sh)] }
+    let cmake_dir = $env.OpenVINO_DIR? | default ''
+    let configured = if $cmake_dir == '' { [] } else { [($cmake_dir | path expand | path dirname | path dirname | path join setupvars.sh)] }
+    let candidates = $preferred ++ $configured ++ [ '/opt/intel/openvino/setupvars.sh' ] ++ (try { glob '/opt/intel/openvino*/setupvars.sh' } catch { [] }) ++ (try { glob ($env.HOME | path join intel 'openvino*' setupvars.sh | into glob) } catch { [] }) ++ (try { glob ($env.HOME | path join .local share openvino '*' setupvars.sh | into glob) } catch { [] })
+    for script in ($candidates | uniq) {
+        if ($script | path exists) {
+            let version = ov-version $script
+            if (ov-compatible $version) { return {script: $script, version: $version} }
+        }
+    }
+    null
+}
+
+def ov-install-dir [] { $env.HOME | path join .local share openvino '2026.5.0' }
+
+def ov-download-url [] {
+    let os = open --raw /etc/os-release | lines | parse "{key}={value}" | transpose --header-row
+    let distro = $os.ID
+    let major = $os.VERSION_ID | split row "." | first
+    let arch = $nu.os-info.arch
+
+    if $distro != "ubuntu" or $major not-in ["22" "24" "26"] or $arch != "x86_64" {
+        error make {
+            msg: $"Unsupported platform: ($distro) ($major) ($arch). Supply --archive or --url."
+        }
+    }
+
+    $"https://storage.openvinotoolkit.org/repositories/openvino/packages/2026.5/linux/openvino_toolkit_ubuntu($major)_($OV_RELEASE)_($arch).tgz"
+}
+
+# Show the discovered compatible C++ runtime (does not install anything).
+export def openvino-runtime [] { ov-discover }
+
 def vendor-script [backend: string] {
     match $backend {
         sycl => ($env.LLAMA_ONEAPI_SETUP? | default '/opt/intel/oneapi/setvars.sh')
-        openvino => ($env.LLAMA_OPENVINO_ROOT? | default '/opt/intel/openvino' | path expand | path join setupvars.sh)
+        openvino => { let found = ov-discover; if $found == null { ov-install-dir | path join setupvars.sh } else { $found.script } }
         _ => null
     }
 }
@@ -49,7 +125,7 @@ const OV_PROFILES = [default balanced low-memory long-context accuracy profiling
 def ov-profiles [] { $OV_PROFILES }
 
 def ov-device [device: string] {
-    let d = $device | str upcase
+    let d = $device | str uppercase
     if not ($d =~ '^(CPU|NPU|GPU(\.[0-9]+)?|GPU\.[0-9]+(,GPU\.[0-9]+)+)$') {
         error make {msg: 'Expected CPU, NPU, GPU, GPU.N or comma-separated numbered GPUs'}
     }
@@ -114,10 +190,14 @@ def backend-command [backend: string, args: list<string>, dry: bool = false] {
         ['env' $"ZES_ENABLE_SYSMAN=($env.ZES_ENABLE_SYSMAN? | default '1')" ]
     } else { ['env'] }
     if $script == null { return ($prefix ++ $args) }
-    if not $dry {
-        # Attempt setup; skip on failure rather than erroring out
-        $prefix ++ ['bash' '-c' 'setup_vendor() { local script="$1"; shift; source "$script" 2>/dev/null || exit $?; shift; exec "$@"' 'toolkit' $script] ++ $args
+    if not $dry and not ($script | path exists) {
+        if $backend == 'openvino' { error make {msg: 'No compatible OpenVINO runtime found. Run toolkit build openvino or toolkit openvino-setup.'} }
+        error make {msg: $"Missing vendor setup script: ($script)"}
     }
+    if not $dry and $backend == 'openvino' and not (ov-compatible (ov-version $script)) {
+        error make {msg: 'OpenVINO runtime could not be validated (requires 2026.5+). Run toolkit openvino-setup.'}
+    }
+    $prefix ++ ['bash' '-c' 'setup_vendor() { local script="$1"; shift; source "$script"; }; setup_vendor "$1" >&2 || exit $?; shift; exec "$@"' 'toolkit' $script] ++ $args
 }
 
 # Print and execute a command. Do not execute anything in dry-run mode.
@@ -174,6 +254,10 @@ export def build [
     let workers = $jobs | default (sys cpu | length)
     if $workers < 1 { error make {msg: 'Jobs must be positive'} }
     if not ($ROOT | path join CMakeLists.txt | path exists) { error make {msg: 'Place toolkit.nu in the llama.cpp repository root'} }
+    if $backend == 'openvino' {
+        let runtime = ov-discover
+        if $runtime == null { openvino-setup --dry-run=$dry_run } else { print $"OpenVINO ($runtime.version): ($runtime.script)" }
+    }
     if $clean { step ['rm' '-rf' '--' $dir] $dry_run }
     let cache = $dir | path join CMakeCache.txt
     if not $clean and ($cache | path exists) {
@@ -297,7 +381,14 @@ export def doctor [backend?: string@backend-names] {
             sycl => { try { backend-exec sycl icpx --version }; try { backend-exec sycl sycl-ls } }
             vulkan => { try { ^vulkaninfo --summary } }
             cuda => { try { ^nvidia-smi } }
-            openvino => { try { backend-exec openvino bash -c 'printf "OpenVINO_DIR=%s\n" "$OpenVINO_DIR"; test -n "$OpenVINO_DIR"' } }
+            openvino => {
+                let version = ov-version $script
+                print {
+                    setup: $script
+                    version: ($version | default "unknown")
+                    detected: ($version != null)
+                }
+            }
             _ => {}
         }
         let exe = build-dir $b false | path join bin llama-cli
@@ -308,7 +399,7 @@ export def doctor [backend?: string@backend-names] {
     }
 }
 
-# Install Ubuntu development dependencies. Drivers and CUDA/OpenVINO SDKs are separate.
+# Install Ubuntu development dependencies. GPU/NPU drivers and CUDA SDK are separate.
 export def deps [backend: string@backend-names, --dry-run, --no-dnn, --gpu-groups] {
     check-backend $backend
     let common = [build-essential cmake ninja-build git curl gpg pkg-config libssl-dev]
@@ -329,33 +420,47 @@ export def deps [backend: string@backend-names, --dry-run, --no-dnn, --gpu-group
         step (['sudo' 'apt-get' 'install' '-y'] ++ $selected_packages) $dry_run
     }
     if $gpu_groups { step ['sudo' 'usermod' '-aG' 'render,video' (^id -un | str trim)] $dry_run }
-    if $backend == 'openvino' { print 'Install OpenVINO Runtime 2026.5+ separately and set LLAMA_OPENVINO_ROOT.' }
+    if $backend == 'openvino' { print 'OpenVINO runtime is discovered or installed automatically by toolkit build openvino.' }
     if $backend == 'cuda' { print 'Install the NVIDIA CUDA toolkit and driver separately.' }
     if $gpu_groups { print 'Log out and back in to apply group changes.' }
 }
 
-# Compatibility helper for OpenVINO build prerequisites.
+# Discover or install a compatible runtime without replacing an existing SDK.
 export def openvino-setup [--dry-run, --archive: path, --url: string] {
-    let dest = $env.LLAMA_OPENVINO_ROOT? | default '/opt/intel/openvino' | path expand
-    deps openvino --dry-run=$dry_run
-    if ($dest | path join setupvars.sh | path exists) {
-        print $"Existing runtime: ($dest); verify version is at least 2026.5"
-        return
-    }
-    if $archive == null and $url == null {
-        print 'Supply --archive /path/to/openvino.tgz or --url <official runtime archive URL> (2026.5+).'
-        return
-    }
     if $archive != null and $url != null { error make {msg: 'Choose --archive or --url, not both'} }
-    if $dry_run { print $"Would extract runtime into ($dest)"; return }
-    let tmp = mktemp -d
-    let file = if $archive != null { $archive | path expand } else { $tmp | path join openvino.tgz }
-    if $url != null { step ['curl' '-fL' '-o' $file $url] }
-    if not ($file | path exists) { error make {msg: 'Archive not found'} }
-    step ['sudo' 'mkdir' '-p' $dest]
-    step ['sudo' 'tar' '-xzf' $file '-C' $dest '--strip-components=1']
+    let found = ov-discover
+    if $found != null {
+        print $"OpenVINO ($found.version): ($found.script)"
+        return
+    }
+    let dest = ov-install-dir
+    let download = if $archive != null { null } else if $url != null { $url } else { ov-download-url }
+    if $dry_run {
+        print $"Would install OpenVINO into ($dest) from ($archive | default $download)"
+        deps openvino --dry-run
+        return
+    }
+    if ($dest | path exists) { error make {msg: $"Incompatible or incomplete runtime at ($dest); move it aside before retrying."} }
+    deps openvino
+    mkdir ($dest | path dirname)
+    let tmp = (^mktemp -d -p ($dest | path dirname) | str trim)
+    try {
+        let file = if $archive != null { $archive | path expand } else { $tmp | path join openvino.tgz }
+        if $download != null { step ['curl' '--fail' '--location' '--retry' '3' '--output' $file $download] }
+        if not ($file | path exists) { error make {msg: 'Archive not found'} }
+        let staged = $tmp | path join runtime
+        mkdir $staged
+        step ['tar' '-xzf' $file '-C' $staged '--strip-components=1']
+        let script = $staged | path join setupvars.sh
+        if not ($script | path exists) or not (ov-compatible (ov-version $script)) {
+            error make {msg: 'Archive does not provide a detectable OpenVINO C++ runtime 2026.5+'}
+        }
+        step ['mv' '-T' '--' $staged $dest]
+    } catch {|e|
+        rm -rf $tmp
+        error make {msg: $e.msg}
+    }
     rm -rf $tmp
-    if not ($dest | path join setupvars.sh | path exists) { error make {msg: 'Archive does not contain expected setupvars.sh'} }
     print $"Runtime installed: ($dest). GPU/NPU drivers remain separate."
 }
 
