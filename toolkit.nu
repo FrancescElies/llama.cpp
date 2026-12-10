@@ -2,6 +2,7 @@
 const ROOT = path self .
 const BACKENDS = {
     cpu: 'CPU inference'
+    cpu-mkl: 'Intel CPU with oneMKL BLAS'
     vulkan: 'Cross-vendor GPU acceleration'
     sycl: 'Intel GPU via oneAPI'
     cuda: 'NVIDIA GPU acceleration'
@@ -33,7 +34,13 @@ def selection-file [] { $ROOT | path join build toolkit-selection.json }
 def selection [] {
     let file = selection-file
     let defaults = {backend: vulkan, device: CPU, debug: false, variant: "", profile: default}
-    if ($file | path exists) { $defaults | merge (open $file) } else { $defaults }
+    if ($file | path exists) { return ($defaults | merge (open $file)) }
+    for b in [vulkan sycl openvino cpu cpu-mkl cuda] {
+        if (build-dir $b false | path join bin llama-cli | path exists) {
+            return ($defaults | upsert backend $b | upsert profile balanced)
+        }
+    }
+    $defaults
 }
 
 # Minimum supported runtime; the download is pinned to the upstream CI version.
@@ -46,7 +53,8 @@ def ov-version [script: string] {
     # Bash is only needed to load Intel's environment.
     let r = (^bash -c '
         unset OpenVINO_DIR
-        source "$1" >&2 || exit 1
+        setup_vendor() { local script="$1"; shift; source "$script"; }
+        setup_vendor "$1" >&2 || exit 1
         printf "%s" "$OpenVINO_DIR"
     ' toolkit $script | complete)
 
@@ -60,8 +68,9 @@ def ov-version [script: string] {
 
     let versions = (
         open --raw $file
+        | lines
         | parse --regex 'set\(PACKAGE_VERSION_(?<key>MAJOR|MINOR|PATCH)\s+"?(?<value>\d+)"?\s*\)'
-        | transpose -r -d
+        | reduce -f {} {|r, acc| $acc | upsert $r.key $r.value }
     )
 
     if not ([MAJOR MINOR PATCH] | all {|k| $k in ($versions | columns) }) {
@@ -94,10 +103,18 @@ def ov-discover [] {
 
 def ov-install-dir [] { $env.HOME | path join .local share openvino '2026.5.0' }
 
+# Only read key/value data; never execute /etc/os-release as shell code.
+def os-release [] {
+    open --raw /etc/os-release
+    | lines
+    | parse --regex '^(?<key>[A-Z_]+)=(?<value>.*)$'
+    | reduce -f {} {|r, acc| $acc | upsert $r.key ($r.value | str trim --char '"' | str trim --char "'") }
+}
+
 def ov-download-url [] {
-    let os = open --raw /etc/os-release | lines | parse "{key}={value}" | transpose --header-row
-    let distro = $os.ID
-    let major = $os.VERSION_ID | split row "." | first
+    let os = os-release
+    let distro = $os.ID? | default "unknown"
+    let major = $os.VERSION_ID? | default "unknown" | split row "." | first
     let arch = $nu.os-info.arch
 
     if $distro != "ubuntu" or $major not-in ["22" "24" "26"] or $arch != "x86_64" {
@@ -112,9 +129,18 @@ def ov-download-url [] {
 # Show the discovered compatible C++ runtime (does not install anything).
 export def openvino-runtime [] { ov-discover }
 
+# Support both the traditional oneAPI layout and the unified toolkit layout.
+def oneapi-script [] {
+    let explicit = $env.LLAMA_ONEAPI_SETUP? | default ''
+    if $explicit != '' { return ($explicit | path expand) }
+    let candidates = ['/opt/intel/oneapi/setvars.sh'] ++ (try { glob '/opt/intel/oneapi/*/oneapi-vars.sh' } catch { [] })
+    $candidates | where {|f| $f | path exists } | get 0? | default '/opt/intel/oneapi/setvars.sh'
+}
+
 def vendor-script [backend: string] {
     match $backend {
-        sycl => ($env.LLAMA_ONEAPI_SETUP? | default '/opt/intel/oneapi/setvars.sh')
+        sycl => (oneapi-script)
+        'cpu-mkl' => (oneapi-script)
         openvino => { let found = ov-discover; if $found == null { ov-install-dir | path join setupvars.sh } else { $found.script } }
         _ => null
     }
@@ -150,7 +176,7 @@ def ov-settings [device: string, profile: string] {
             {GGML_OPENVINO_EXACT_ZERO_POINT: '1'}
         }
         profiling => { {GGML_OPENVINO_PROFILING: '1'} }
-        _ => {}
+        _ => { {} }
     }
     # Explicit environment overrides win over profile settings, except selected device.
     let overrides = $env | transpose key value | where {|r| $r.key | str starts-with 'GGML_OPENVINO_'} | reduce -f {} {|r, acc| $acc | upsert $r.key $r.value }
@@ -222,10 +248,26 @@ def --wrapped backend-exec [backend: string, ...args: string] {
 
 # List available toolkit commands.
 @example 'Show toolkit help' { toolkit }
-export def main [] {
-    print 'llama.cpp Development Toolkit'
-    print 'Usage: toolkit <command>'
-    scope commands | where name =~ '^toolkit ' | sort-by name | select name description
+export def --wrapped main [action?: string, ...args: string] {
+    if $action == 'bridge' {
+        # Script-mode API for external Nushell modules. Model arguments stay argv,
+        # not interpolated into a shell command. JSON responses are machine-readable.
+        match ($args | get 0?) {
+            'status' => { selection-details | to json -r }
+            'builds' => { builds | to json -r }
+            'activate' => {
+                let opts = $args.1 | from json
+                activate $opts.backend --device $opts.device --debug=$opts.debug --variant $opts.variant --profile $opts.profile | to json -r
+            }
+            'launch' => { launch $args.1 ...($args | skip 2) }
+            'devices' => { devices }
+            _ => { error make {msg: 'Unknown toolkit bridge action'} }
+        }
+    } else {
+        print 'llama.cpp Development Toolkit'
+        print 'Usage: toolkit <command>'
+        scope commands | where name =~ '^toolkit ' | sort-by name | select name description
+    }
 }
 
 # Configure and compile an isolated backend build.
@@ -251,7 +293,7 @@ export def build [
         $parts | str join '-'
     }
     let dir = build-dir $backend $debug $variant
-    let workers = $jobs | default (sys cpu | length)
+    let workers = $jobs | default ([8 (sys cpu | length)] | math min)
     if $workers < 1 { error make {msg: 'Jobs must be positive'} }
     if not ($ROOT | path join CMakeLists.txt | path exists) { error make {msg: 'Place toolkit.nu in the llama.cpp repository root'} }
     if $backend == 'openvino' {
@@ -265,8 +307,8 @@ export def build [
         if ($text | str contains 'CMAKE_GENERATOR:INTERNAL=') and not ($text | str contains 'CMAKE_GENERATOR:INTERNAL=Ninja') {
             error make {msg: 'CMake generator mismatch; use --clean'}
         }
-        if $backend == 'sycl' and not ($text | lines | any {|l| ($l | str starts-with 'CMAKE_CXX_COMPILER:') and ($l | str contains 'icpx') }) {
-            error make {msg: 'SYCL compiler cache mismatch; use --clean'}
+        if $backend in [sycl cpu-mkl] and not ($text | lines | any {|l| ($l | str starts-with 'CMAKE_CXX_COMPILER:') and ($l | str contains 'icpx') }) {
+            error make {msg: 'Intel compiler cache mismatch; use --clean'}
         }
     }
     let kind = if $debug { 'Debug' } else { 'Release' }
@@ -274,7 +316,7 @@ export def build [
         let value = if $b == $backend { 'ON' } else { 'OFF' }
         $"-DGGML_($b | str uppercase)=($value)"
     }
-    let compiler = if $backend == 'sycl' { ['-DCMAKE_C_COMPILER=icx' '-DCMAKE_CXX_COMPILER=icpx'] } else { [] }
+    let compiler = if $backend in [sycl cpu-mkl] { ['-DCMAKE_C_COMPILER=icx' '-DCMAKE_CXX_COMPILER=icpx'] } else { [] }
     let sycl_flags = if $backend == 'sycl' {
         [
             $"-DGGML_SYCL_F16=(if $f32 { 'OFF' } else { 'ON' })"
@@ -283,7 +325,9 @@ export def build [
             $"-DGGML_SYCL_DEVICE_ARCH=($arch | default '')"
         ]
     } else { [] }
-    let all_flags = $flags ++ $compiler ++ $sycl_flags ++ $cmake
+    let blas = if $backend == 'cpu-mkl' { ['-DGGML_BLAS=ON' '-DGGML_BLAS_VENDOR=Intel10_64lp'] } else { ['-DGGML_BLAS=OFF'] }
+    let ccache = if (which ccache | is-not-empty) { ['-DGGML_CCACHE=ON'] } else { ['-DGGML_CCACHE=OFF'] }
+    let all_flags = $flags ++ $compiler ++ $sycl_flags ++ $blas ++ $ccache ++ ['-DGGML_NATIVE=ON'] ++ $cmake
     step (backend-command $backend (['cmake' '-S' $ROOT '-B' $dir '-G' 'Ninja' $"-DCMAKE_BUILD_TYPE=($kind)"] ++ $all_flags) $dry_run) $dry_run
     step (backend-command $backend ['cmake' '--build' $dir '--parallel' ($workers | into string)] $dry_run) $dry_run
     if $dry_run { return }
@@ -293,10 +337,10 @@ export def build [
 }
 
 # Build selected backends sequentially, stopping on failure.
-export def build-all [targets: list<string> = [cpu vulkan sycl cuda openvino], --clean, --debug, --jobs(-j): int, --dry-run] {
+export def build-all [targets: list<string> = [cpu cpu-mkl vulkan sycl cuda openvino], --clean, --debug, --jobs(-j): int, --dry-run] {
     for backend in $targets { check-backend $backend }
     for backend in $targets {
-        build $backend --clean=$clean --debug=$debug --dry-run=$dry_run --jobs ($jobs | default (sys cpu | length))
+        build $backend --clean=$clean --debug=$debug --dry-run=$dry_run --jobs ($jobs | default ([8 (sys cpu | length)] | math min))
     }
 }
 
@@ -311,6 +355,8 @@ export def builds [] {
         if ($meta | path exists) {
             let m = open $meta
             $m | merge {built: ($dir | path join bin llama-cli | path exists), active: ($dir == (build-dir $active.backend $active.debug $active.variant)), path: $dir}
+        } else if ($dir | path join bin llama-cli | path exists) {
+            {backend: ($dir | path basename), variant: '', configuration: 'unknown', built: true, active: ($dir == (build-dir $active.backend $active.debug $active.variant)), path: $dir}
         } else { null }
     } | compact
 }
@@ -326,8 +372,19 @@ export def activate [backend: string@backend-names, --device: string = 'CPU', --
     selection
 }
 
+# Report the selected path and whether the choice is explicit or automatic.
+def selection-details [] {
+    let s = selection
+    let bin = build-dir $s.backend $s.debug $s.variant | path join bin
+    $s | merge {
+        path: $bin
+        installed: ($bin | path join llama-cli | path exists)
+        persisted: (selection-file | path exists)
+    }
+}
+
 # Show active backend configuration.
-export def status [] { selection }
+export def status [] { selection-details }
 
 # Execute a llama.cpp binary from the selected build.
 export def --wrapped launch [binary: string, ...args: string] {
@@ -368,7 +425,7 @@ export def update [--dry-run] {
 
 # Report tools, hardware nodes, permissions and vendor runtime visibility.
 export def doctor [backend?: string@backend-names] {
-    let tools = [git cmake ninja bash gcc g++ nvcc vulkaninfo clinfo ldd] | each {|name| {name: $name, found: (which $name | is-not-empty)} }
+    let tools = [git cmake ninja ccache bash gcc g++ nvcc vulkaninfo clinfo ldd] | each {|name| {name: $name, found: (which $name | is-not-empty)} }
     print $tools
     let groups = (^id -nG | str trim | split row ' ')
     print {render_group: ('render' in $groups), video_group: ('video' in $groups), gpu_nodes: (glob '/dev/dri/renderD*'), npu_nodes: (glob '/dev/accel/*')}
@@ -376,9 +433,14 @@ export def doctor [backend?: string@backend-names] {
     for b in $targets {
         print $"--- ($b) ---"
         let script = vendor-script $b
-        if $script != null and not ($script | path exists) { print $"Missing: ($script)"; continue }
+        if $script != null and not ($script | path exists) {
+            print $"Missing: ($script)"
+            if $b == 'openvino' { print 'Run toolkit openvino-setup or toolkit build openvino.' }
+            continue
+        }
         match $b {
             sycl => { try { backend-exec sycl icpx --version }; try { backend-exec sycl sycl-ls } }
+            'cpu-mkl' => { try { backend-exec cpu-mkl icpx --version } }
             vulkan => { try { ^vulkaninfo --summary } }
             cuda => { try { ^nvidia-smi } }
             openvino => {
@@ -387,6 +449,7 @@ export def doctor [backend?: string@backend-names] {
                     setup: $script
                     version: ($version | default "unknown")
                     detected: ($version != null)
+                    compatible: (ov-compatible $version)
                 }
             }
             _ => {}
@@ -402,21 +465,38 @@ export def doctor [backend?: string@backend-names] {
 # Install Ubuntu development dependencies. GPU/NPU drivers and CUDA SDK are separate.
 export def deps [backend: string@backend-names, --dry-run, --no-dnn, --gpu-groups] {
     check-backend $backend
-    let common = [build-essential cmake ninja-build git curl gpg pkg-config libssl-dev]
+    let common = [build-essential cmake ninja-build git curl gpg pkg-config libssl-dev ccache]
     let extra = match $backend {
         sycl => [clinfo]
-        vulkan => [libvulkan-dev vulkan-tools glslc spirv-headers]
+        vulkan => [libvulkan-dev vulkan-tools glslc spirv-headers mesa-vulkan-drivers]
         openvino => [libtbb12 python3-pip wget tar ocl-icd-opencl-dev opencl-headers opencl-clhpp-headers intel-opencl-icd]
         _ => []
     }
     step ['sudo' 'apt-get' 'update'] $dry_run
     step (['sudo' 'apt-get' 'install' '-y'] ++ $common ++ $extra) $dry_run
-    if $backend == 'sycl' {
-        step ['bash' '-o' 'pipefail' '-c' 'curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | gpg --dearmor | sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg >/dev/null'] $dry_run
-        step ['bash' '-o' 'pipefail' '-c' 'echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" | sudo tee /etc/apt/sources.list.d/oneAPI.list >/dev/null'] $dry_run
+    if $backend in [sycl cpu-mkl] {
+        let key_url = 'https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB'
+        let keyring = '/usr/share/keyrings/oneapi-archive-keyring.gpg'
+        let apt_list = '/etc/apt/sources.list.d/oneAPI.list'
+        if $dry_run {
+            print $"Would download ($key_url), dearmor to ($keyring), and configure ($apt_list)"
+        } else {
+            let tmp = mktemp -d
+            try {
+                let key = $tmp | path join intel.pub
+                let gpg = $tmp | path join intel.gpg
+                let repo = $tmp | path join oneAPI.list
+                step ['curl' '-fsSL' '-o' $key $key_url]
+                step ['gpg' '--batch' '--dearmor' '--output' $gpg $key]
+                $"deb [signed-by=($keyring)] https://apt.repos.intel.com/oneapi all main\n" | save $repo
+                step ['sudo' 'install' '-m' '0644' $gpg $keyring]
+                step ['sudo' 'install' '-m' '0644' $repo $apt_list]
+            } catch {|e| rm -rf $tmp; error make {msg: $e.msg} }
+            rm -rf $tmp
+        }
         step ['sudo' 'apt-get' 'update'] $dry_run
-        let packages = [intel-oneapi-compiler-dpcpp-cpp intel-oneapi-mkl-devel intel-oneapi-dpl-devel]
-        let selected_packages = if $no_dnn { $packages } else { $packages | append intel-oneapi-dnnl-devel }
+        let packages = [intel-oneapi-compiler-dpcpp-cpp intel-oneapi-mkl-devel]
+        let selected_packages = if $backend == 'cpu-mkl' { $packages } else if $no_dnn { $packages | append intel-oneapi-dpl-devel } else { $packages ++ [intel-oneapi-dpl-devel intel-oneapi-dnnl-devel] }
         step (['sudo' 'apt-get' 'install' '-y'] ++ $selected_packages) $dry_run
     }
     if $gpu_groups { step ['sudo' 'usermod' '-aG' 'render,video' (^id -un | str trim)] $dry_run }
@@ -464,10 +544,37 @@ export def openvino-setup [--dry-run, --archive: path, --url: string] {
     print $"Runtime installed: ($dest). GPU/NPU drivers remain separate."
 }
 
+
+# Install the official NPU driver packages for this Ubuntu release. No automatic
+# package purges or third-party PPA changes; dependency resolution is left to apt.
+export def install-npu-driver [--dry-run] {
+    let os = os-release
+    if ($os.ID? | default '') != 'ubuntu' { error make {msg: 'NPU driver installer supports Ubuntu only'} }
+    let tag = $"ubuntu($os.VERSION_ID | str replace --all '.' '')"
+    let release = http get https://api.github.com/repos/intel/linux-npu-driver/releases/latest
+    let asset = $release.assets | where {|r| ($r.name | str contains $tag) and ($r.name | str ends-with '.tar.gz') } | get 0?
+    if $asset == null { error make {msg: $"No ($tag) driver archive in ($release.tag_name)"} }
+    print $"NPU driver: ($release.tag_name), ($asset.name)"
+    if $dry_run { print $asset.browser_download_url; return }
+    let tmp = mktemp -d
+    try {
+        let archive = $tmp | path join npu.tar.gz
+        step ['curl' '-fL' '-o' $archive $asset.browser_download_url]
+        step ['tar' '-xzf' $archive '-C' $tmp]
+        let packages = glob ($tmp | path join '**' '*.deb' | into glob) | where {|f| not ($f | str contains 'dbgsym') }
+        if ($packages | is-empty) { error make {msg: 'No driver packages found in archive'} }
+        step ['sudo' 'apt-get' 'install' '-y' 'libtbb12' 'libze1' ...$packages]
+    } catch {|e| rm -rf $tmp; error make {msg: $e.msg} }
+    rm -rf $tmp
+    print 'Reboot, then run toolkit doctor openvino. Add render group separately if required.'
+}
+
+def "nu-complete models" [] { (ls ~/models/**/*gguf) | get name }
+
 # Compare identical prompt/decode tests across builds; failed tests remain in the output.
 export def bench [
-    model: path = ~/models/lfm2.5-24b-a2b/LFM2.5-24B-A2B-Q4_K_M.gguf
-    --backends: list<string> = [cpu vulkan sycl cuda openvino]
+    --model: path@"nu-complete models" = ~/models/lfm2.5-8b-a1b/LFM2.5-8B-A1B-Q4_K_M.gguf
+    --backends: list<string> = [cpu cpu-mkl vulkan sycl cuda openvino]
     --devices: list<string> = [CPU GPU NPU]
     --prompt: int = 512
     --gen: int = 128
@@ -490,7 +597,7 @@ export def bench [
         let exe = build-dir $b false $variant | path join bin llama-bench
         let targets = if $b == 'openvino' { $devices } else { ['default'] }
         for d in $targets {
-            let layers = if $b == 'cpu' { 0 } else { $ngl }
+            let layers = if $b in [cpu cpu-mkl] { 0 } else { $ngl }
             let base = {backend: $b, device: $d, variant: $variant, profile: (if $b == "openvino" { $profile } else { "default" }), cache: (if $b == "openvino" { $cache } else { "n/a" })}
             print -e $"Benchmarking ($b)/($d)"
             let row = try {
