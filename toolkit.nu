@@ -272,7 +272,7 @@ export def build [
     let kind = if $debug { 'Debug' } else { 'Release' }
     let flags = [sycl vulkan cuda openvino] | each {|b|
         let value = if $b == $backend { 'ON' } else { 'OFF' }
-        $"-DGGML_($b | str upcase)=($value)"
+        $"-DGGML_($b | str uppercase)=($value)"
     }
     let compiler = if $backend == 'sycl' { ['-DCMAKE_C_COMPILER=icx' '-DCMAKE_CXX_COMPILER=icpx'] } else { [] }
     let sycl_flags = if $backend == 'sycl' {
@@ -319,7 +319,7 @@ export def builds [] {
 export def activate [backend: string@backend-names, --device: string = 'CPU', --debug, --variant: string = '', --profile: string@ov-profiles = 'balanced'] {
     let dir = build-dir $backend $debug $variant
     if not ($dir | path join bin llama-cli | path exists) { error make {msg: $"Missing build: ($dir)"} }
-    let device = $device | str upcase
+    let device = $device | str uppercase
     if $backend == 'openvino' { ov-settings $device $profile | ignore }
     mkdir ($ROOT | path join build)
     {backend: $backend, device: $device, debug: $debug, variant: $variant, profile: $profile} | save -f (selection-file)
@@ -466,7 +466,7 @@ export def openvino-setup [--dry-run, --archive: path, --url: string] {
 
 # Compare identical prompt/decode tests across builds; failed tests remain in the output.
 export def bench [
-    model: path
+    model: path = ~/models/lfm2.5-24b-a2b/LFM2.5-24B-A2B-Q4_K_M.gguf
     --backends: list<string> = [cpu vulkan sycl cuda openvino]
     --devices: list<string> = [CPU GPU NPU]
     --prompt: int = 512
