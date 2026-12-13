@@ -264,6 +264,18 @@ export def --wrapped main [action?: string, ...args: string] {
             'devices' => { devices }
             _ => { error make {msg: 'Unknown toolkit bridge action'} }
         }
+    } else if $action == 'doctor' {
+        # Routed so script callers (ai-tools llm diagnose) can reuse the real checks.
+        doctor ($args | get 0?)
+    } else if $action == 'deps' {
+        # Routed so other checkouts can delegate host package provisioning here.
+        let rest = $args | skip 1
+        let backend = $args | get 0?
+        if $backend == null {
+            print 'Usage: toolkit deps <cpu|cpu-mkl|vulkan|sycl|cuda|openvino> [--dry-run --no-dnn --gpu-groups]'
+        } else {
+            deps $backend --dry-run=('--dry-run' in $rest) --no-dnn=('--no-dnn' in $rest) --gpu-groups=('--gpu-groups' in $rest)
+        }
     } else {
         print 'llama.cpp Development Toolkit'
         print 'Usage: toolkit <command>'
@@ -468,7 +480,7 @@ export def deps [backend: string@backend-names, --dry-run, --no-dnn, --gpu-group
     check-backend $backend
     let common = [build-essential cmake ninja-build git curl gpg pkg-config libssl-dev ccache]
     let extra = match $backend {
-        sycl => [clinfo]
+        sycl => [clinfo intel-opencl-icd libze1 libze-intel-gpu1 libze-dev]
         vulkan => [libvulkan-dev vulkan-tools glslc spirv-headers mesa-vulkan-drivers]
         openvino => [libtbb12 python3-pip wget tar ocl-icd-opencl-dev opencl-headers opencl-clhpp-headers intel-opencl-icd]
         _ => []
