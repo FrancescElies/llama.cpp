@@ -213,7 +213,8 @@ export def openvino-profile [device: string = 'NPU', profile: string@ov-profiles
 def backend-command [backend: string, args: list<string>, dry: bool = false] {
     let script = vendor-script $backend
     let prefix = if $backend == 'sycl' {
-        ['env' $"ZES_ENABLE_SYSMAN=($env.ZES_ENABLE_SYSMAN? | default '1')" ]
+        # Persistent JIT cache avoids multi-minute kernel recompiles on every server start.
+        ['env' $"ZES_ENABLE_SYSMAN=($env.ZES_ENABLE_SYSMAN? | default '1')" $"SYCL_CACHE_PERSISTENT=($env.SYCL_CACHE_PERSISTENT? | default '1')"]
     } else { ['env'] }
     if $script == null { return ($prefix ++ $args) }
     if not $dry and not ($script | path exists) {
@@ -569,11 +570,11 @@ export def install-npu-driver [--dry-run] {
     print 'Reboot, then run toolkit doctor openvino. Add render group separately if required.'
 }
 
-def "nu-complete models" [] { (ls ~/models/**/*gguf) | get name }
+def "nu-complete models" [] { glob ($env.HOME | path join models '**' '*.gguf' | into glob) }
 
 # Compare identical prompt/decode tests across builds; failed tests remain in the output.
 export def bench [
-    --model: path@"nu-complete models" = ~/models/lfm2.5-8b-a1b/LFM2.5-8B-A1B-Q4_K_M.gguf
+    --model: path@"nu-complete models"
     --backends: list<string> = [cpu cpu-mkl vulkan sycl cuda openvino]
     --devices: list<string> = [CPU GPU NPU]
     --prompt: int = 512
@@ -586,8 +587,9 @@ export def bench [
     --cache: string = 'warm'
     --ub: int = 256
 ] {
+    if $model == null { error make {msg: 'Pass --model <file.gguf>'} }
     let model = $model | path expand
-    if not ($model | path exists) { error make {msg: 'Model not found'} }
+    if not ($model | path exists) { error make {msg: $"Model not found: ($model)"} }
     if $prompt < 1 or $gen < 1 or $repeats < 1 { error make {msg: 'Benchmark counts must be positive'} }
     if $cache not-in [cold warm off] { error make {msg: 'Cache must be cold, warm or off'} }
     if $ub < 1 { error make {msg: 'Ubatch must be positive'} }
