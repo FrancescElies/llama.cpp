@@ -213,8 +213,12 @@ export def openvino-profile [device: string = 'NPU', profile: string@ov-profiles
 def backend-command [backend: string, args: list<string>, dry: bool = false] {
     let script = vendor-script $backend
     let prefix = if $backend == 'sycl' {
-        # Persistent JIT cache avoids multi-minute kernel recompiles on every server start.
-        ['env' $"ZES_ENABLE_SYSMAN=($env.ZES_ENABLE_SYSMAN? | default '1')" $"SYCL_CACHE_PERSISTENT=($env.SYCL_CACHE_PERSISTENT? | default '1')"]
+        # Do NOT default SYCL_CACHE_PERSISTENT=1: upstream llama.cpp SYCL docs warn it crashes,
+        # and here libsycl SIGSEGVs in PersistentDeviceCodeCache::getItemFromDisc ->
+        # getSortedImages -> strcmp on the first cached kernel (oneAPI 2026.2, driver 1.18.40196).
+        # Leave it unset (in-memory cache) unless the user opts in explicitly.
+        let cache = if ($env.SYCL_CACHE_PERSISTENT? | is-empty) { [] } else { [$"SYCL_CACHE_PERSISTENT=($env.SYCL_CACHE_PERSISTENT)"] }
+        ['env' $"ZES_ENABLE_SYSMAN=($env.ZES_ENABLE_SYSMAN? | default '1')" ...$cache]
     } else { ['env'] }
     if $script == null { return ($prefix ++ $args) }
     if not $dry and not ($script | path exists) {
