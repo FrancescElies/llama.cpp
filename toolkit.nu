@@ -33,7 +33,7 @@ def selection-file [] { $ROOT | path join build toolkit-selection.json }
 
 def selection [] {
     let file = selection-file
-    let defaults = {backend: vulkan, device: CPU, debug: false, variant: "", profile: default}
+    let defaults = {backend: vulkan, device: CPU, debug: false, variant: "", profile: balanced}
     if ($file | path exists) { return ($defaults | merge (open $file)) }
     for b in [vulkan sycl openvino cpu cpu-mkl cuda] {
         if (build-dir $b false | path join bin llama-cli | path exists) {
@@ -83,6 +83,7 @@ def ov-version [script: string] {
 def ov-compatible [version: any] {
     if $version == null { return false }
     let parts = $version | split row '.' | each {|x| $x | into int }
+    if ($parts | length) < 2 { return false }
     ($parts.0 > 2026) or ($parts.0 == 2026 and $parts.1 >= 5)
 }
 
@@ -179,12 +180,14 @@ def ov-settings [device: string, profile: string] {
         _ => { {} }
     }
     # Explicit environment overrides win over profile settings, except selected device.
-    let overrides = $env | transpose key value | where {|r| $r.key | str starts-with 'GGML_OPENVINO_'} | reduce -f {} {|r, acc| $acc | upsert $r.key $r.value }
+    # Empty values are treated as unset; an empty path would be used literally.
+    let overrides = $env | transpose key value | where {|r| ($r.key | str starts-with 'GGML_OPENVINO_') and ($r.value | is-not-empty)} | reduce -f {} {|r, acc| $acc | upsert $r.key $r.value }
     $settings | merge $overrides | upsert GGML_OPENVINO_DEVICE $d
 }
 
 def ov-cache [] {
-    $env.GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR? | default ($env.HOME | path join .cache llama.cpp openvino)
+    let configured = $env.GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR? | default ''
+    if $configured == '' { $env.HOME | path join .cache llama.cpp openvino } else { $configured }
 }
 
 # Add defaults only when the caller did not specify the relevant option.
@@ -266,6 +269,13 @@ export def --wrapped main [action?: string, ...args: string] {
             }
             'launch' => { launch $args.1 ...($args | skip 2) }
             'devices' => { devices }
+            'bench' => {
+                # One JSON object of arguments; models keep their own paths.
+                let o = $args.1 | from json
+                let backends = $o.backends? | default [cpu cpu-mkl vulkan sycl cuda openvino]
+                let devices = $o.devices? | default [CPU GPU NPU]
+                bench --model $o.model --backends $backends --devices $devices --ubs ($o.ubs? | default '') --prompt ($o.prompt? | default 512) --gen ($o.gen? | default 128) --repeats ($o.repeats? | default 3) --fa ($o.fa? | default '') | to json -r
+            }
             _ => { error make {msg: 'Unknown toolkit bridge action'} }
         }
     } else if $action == 'doctor' {
@@ -287,6 +297,72 @@ export def --wrapped main [action?: string, ...args: string] {
     }
 }
 
+# AOT device images are lowered by ocloc; the AOT path stays off by default here.
+def ocloc-available [] {
+    (which ocloc | is-not-empty) or ('/usr/bin/ocloc' | path exists) or not ((glob '/opt/intel/oneapi/compiler/*/bin/ocloc' | where {|f| $f | path exists }) | is-empty)
+}
+
+def machine-file [] { $ROOT | path join build toolkit-machine.json }
+
+# Saved per-machine tuning; null until `toolkit tune` runs.
+def machine-profile [] {
+    let file = machine-file
+    if ($file | path exists) { open $file } else { null }
+}
+
+def cpu-name [] {
+    open /proc/cpuinfo | lines | where {|l| $l | str starts-with 'model name' } | get 0? | default '' | split row ':' | get 1? | default '' | str trim
+}
+
+# Rendering GPU of the machine; the first card bound to an Intel display driver.
+# /sys/class/drm entries are symlinks, so list the entries instead of globbing through them.
+def gpu-pci [] {
+    let root = '/sys/class/drm'
+    if not ($root | path exists) { return 'unknown' }
+    ls -a $root | get name | where {|n| ($n | path basename) =~ '^card[0-9]+$' } | each {|card|
+        let file = $card | path join device uevent
+        if not ($file | path exists) { return null }
+        let kv = (open $file | lines | parse --regex '^(?<key>[A-Z_]+)=(?<value>.*)$' | reduce -f {} {|row, acc| $acc | upsert $row.key $row.value })
+        if ($kv.DRIVER? | default '') in [xe i915] { $kv.PCI_ID? } else { null }
+    } | compact | get 0? | default 'unknown'
+}
+
+# oneAPI ships versioned compiler folders; latest is a symlink whose version file is absent.
+def oneapi-version [] {
+    let root = '/opt/intel/oneapi/compiler'
+    if not ($root | path exists) { return 'none' }
+    ls -a $root | get name | where {|n| ($n | path basename) =~ '^[0-9]+[.][0-9]+$' } | sort | last | default 'none' | path basename
+}
+
+# Record the fastest measured build and launch options for this machine.
+# Values come from dotfiles docs/llm-backend-perf.md; re-run `toolkit bench` and
+# `toolkit tune` when the hardware or oneAPI changes.
+@example 'Save the tuned options for this machine' { toolkit tune }
+export def tune [--dry-run] {
+    let profile = {
+        host: (sys host | get hostname)
+        cpu: (cpu-name)
+        gpu: (gpu-pci)
+        oneapi: (oneapi-version)
+        saved_at: (date now | into string)
+        source: 'dotfiles docs/llm-backend-perf.md'
+        backends: {
+            # F16 and oneDNN are the measured prompt-speed winners; AOT regressed here.
+            sycl: {f16: true, dnn: true, xmx: true, lto: false, arch: null, ub: 2048, fa: 'auto'}
+            vulkan: {ub: 2048, fa: 'auto'}
+            cpu: {ub: 512, fa: 'auto'}
+            'cpu-mkl': {ub: 512, fa: 'auto'}
+            # its compiled kernels prefer a small ubatch
+            openvino: {ub: 256, fa: 'auto'}
+        }
+    }
+    if $dry_run { return $profile }
+    mkdir ($ROOT | path join build)
+    $profile | save -f (machine-file)
+    print {saved: (machine-file), gpu: $profile.gpu, oneapi: $profile.oneapi}
+    $profile
+}
+
 # Configure and compile an isolated backend build.
 @example 'Build OpenVINO' { toolkit build openvino }
 export def build [
@@ -300,14 +376,36 @@ export def build [
     --f32
     --no-dnn
     --no-xmx
+    --lto
     --arch: string
+    --tuned
 ] {
-    if $backend != 'sycl' and ($f32 or $no_dnn or $no_xmx or $arch != null) {
+    if $backend != 'sycl' and ($f32 or $no_dnn or $no_xmx or $lto or $arch != null) {
         error make {msg: 'SYCL options require the sycl backend'}
     }
+    # --tuned applies the recorded machine profile; an explicit flag still wins.
+    let machine = if $tuned { machine-profile } else { null }
+    if $tuned and $machine == null { error make {msg: 'No machine profile. Run toolkit tune first.'} }
+    let saved = if $machine == null { {} } else { $machine.backends? | default {} | get -o $backend | default {} }
+    let use_f16 = (not $f32) and ($saved.f16? | default true)
+    let use_dnn = (not $no_dnn) and ($saved.dnn? | default true)
+    let use_xmx = (not $no_xmx) and ($saved.xmx? | default true)
+    let use_lto = $lto or ($saved.lto? | default false)
+    let arch = if $arch != null { $arch } else { $saved.arch? }
     let variant = if $variant != '' { $variant } else {
-        let parts = ([(if $f32 { 'f32' } else { '' }) (if $no_dnn { 'no-dnn' } else { '' }) (if $no_xmx { 'no-xmx' } else { '' }) ($arch | default '')] | where $it != '')
+        let parts = ([(if not $use_f16 { 'f32' } else { '' }) (if not $use_dnn { 'no-dnn' } else { '' }) (if not $use_xmx { 'no-xmx' } else { '' }) (if $use_lto { 'lto' } else { '' }) ($arch | default '')] | where {|p| $p != ''})
         $parts | str join '-'
+    }
+    if $tuned and $backend == 'sycl' {
+        print -e $"tuned: F16=(if $use_f16 { 'ON' } else { 'OFF' }) oneDNN=(if $use_dnn { 'ON' } else { 'OFF' }) XMX=(if $use_xmx { 'ON' } else { 'OFF' }) LTO=(if $use_lto { 'ON' } else { 'OFF' }) arch=($arch | default 'JIT')"
+    }
+    # Measured on the Arc B390 iGPU (Xe3, oneAPI 2026.2); see dotfiles docs/llm-backend-perf.md.
+    # The fastest set is the default, so these flags only warn what a change costs.
+    if $f32 { print -e 'warning: F16 off cost 2.5-3.2x prompt speed here (1138 vs 2869 t/s); decode unchanged' }
+    if $no_dnn { print -e 'warning: oneDNN off cost 6-15% prompt speed here (2703 vs 2869 t/s); decode unchanged' }
+    if $lto { print -e 'note: LTO is neutral here (2897 vs 2869 t/s, within noise)' }
+    if $backend == 'sycl' and $arch != null and not (ocloc-available) {
+        error make {msg: 'AOT needs ocloc (apt install intel-ocloc). AOT also measured 1.7-3.9x slower on the ESIMD MoE GEMM; leave --arch unset.'}
     }
     let dir = build-dir $backend $debug $variant
     let workers = $jobs | default ([8 (sys cpu | length)] | math min)
@@ -335,16 +433,17 @@ export def build [
     }
     let compiler = if $backend in [sycl cpu-mkl] { ['-DCMAKE_C_COMPILER=icx' '-DCMAKE_CXX_COMPILER=icpx'] } else { [] }
     let sycl_flags = if $backend == 'sycl' {
+        let arch_flag = if $arch == null { [] } else { [$"-DGGML_SYCL_DEVICE_ARCH=($arch)"] }
         [
-            $"-DGGML_SYCL_F16=(if $f32 { 'OFF' } else { 'ON' })"
-            $"-DGGML_SYCL_DNN=(if $no_dnn { 'OFF' } else { 'ON' })"
-            $"-DGGML_SYCL_SUPPORT_XMX=(if $no_xmx { 'OFF' } else { 'ON' })"
-            $"-DGGML_SYCL_DEVICE_ARCH=($arch | default '')"
-        ]
+            $"-DGGML_SYCL_F16=(if $use_f16 { 'ON' } else { 'OFF' })"
+            $"-DGGML_SYCL_DNN=(if $use_dnn { 'ON' } else { 'OFF' })"
+            $"-DGGML_SYCL_SUPPORT_XMX=(if $use_xmx { 'ON' } else { 'OFF' })"
+        ] ++ $arch_flag
     } else { [] }
     let blas = if $backend == 'cpu-mkl' { ['-DGGML_BLAS=ON' '-DGGML_BLAS_VENDOR=Intel10_64lp'] } else { ['-DGGML_BLAS=OFF'] }
     let ccache = if (which ccache | is-not-empty) { ['-DGGML_CCACHE=ON'] } else { ['-DGGML_CCACHE=OFF'] }
-    let all_flags = $flags ++ $compiler ++ $sycl_flags ++ $blas ++ $ccache ++ ['-DGGML_NATIVE=ON'] ++ $cmake
+    let lto_flag = if $use_lto { ['-DGGML_LTO=ON'] } else { ['-DGGML_LTO=OFF'] }
+    let all_flags = $flags ++ $compiler ++ $sycl_flags ++ $blas ++ $ccache ++ $lto_flag ++ ['-DGGML_NATIVE=ON'] ++ $cmake
     step (backend-command $backend (['cmake' '-S' $ROOT '-B' $dir '-G' 'Ninja' $"-DCMAKE_BUILD_TYPE=($kind)"] ++ $all_flags) $dry_run) $dry_run
     step (backend-command $backend ['cmake' '--build' $dir '--parallel' ($workers | into string)] $dry_run) $dry_run
     if $dry_run { return }
@@ -354,10 +453,10 @@ export def build [
 }
 
 # Build selected backends sequentially, stopping on failure.
-export def build-all [targets: list<string> = [cpu cpu-mkl vulkan sycl cuda openvino], --clean, --debug, --jobs(-j): int, --dry-run] {
+export def build-all [targets: list<string> = [cpu cpu-mkl vulkan sycl cuda openvino], --clean, --debug, --jobs(-j): int, --dry-run, --lto] {
     for backend in $targets { check-backend $backend }
     for backend in $targets {
-        build $backend --clean=$clean --debug=$debug --dry-run=$dry_run --jobs ($jobs | default ([8 (sys cpu | length)] | math min))
+        build $backend --clean=$clean --debug=$debug --dry-run=$dry_run --jobs ($jobs | default ([8 (sys cpu | length)] | math min)) --lto=$lto
     }
 }
 
@@ -397,6 +496,7 @@ def selection-details [] {
         path: $bin
         installed: ($bin | path join llama-cli | path exists)
         persisted: (selection-file | path exists)
+        tuned: ((machine-file | path exists) | into bool)
     }
 }
 
@@ -442,6 +542,8 @@ export def update [--dry-run] {
 
 # Report tools, hardware nodes, permissions and vendor runtime visibility.
 export def doctor [backend?: string@backend-names] {
+    let tuned = machine-profile
+    print {machine_tuning: (if $tuned == null { 'none (run toolkit tune)' } else { $"($tuned.saved_at) gpu=($tuned.gpu) oneapi=($tuned.oneapi)" })}
     let tools = [git cmake ninja ccache bash gcc g++ nvcc vulkaninfo clinfo ldd] | each {|name| {name: $name, found: (which $name | is-not-empty)} }
     print $tools
     let groups = (^id -nG | str trim | split row ' ')
@@ -601,14 +703,19 @@ export def bench [
     --out: path
     --profile: string@ov-profiles = 'balanced'
     --cache: string = 'warm'
-    --ub: int = 256
+    --ubs: string = ''
+    --fa: string = ''
 ] {
     if $model == null { error make {msg: 'Pass --model <file.gguf>'} }
     let model = $model | path expand
     if not ($model | path exists) { error make {msg: $"Model not found: ($model)"} }
     if $prompt < 1 or $gen < 1 or $repeats < 1 { error make {msg: 'Benchmark counts must be positive'} }
     if $cache not-in [cold warm off] { error make {msg: 'Cache must be cold, warm or off'} }
-    if $ub < 1 { error make {msg: 'Ubatch must be positive'} }
+    # llama-bench takes comma-separated lists; a larger ubatch is the biggest prompt-speed lever.
+    # Empty means: take the saved machine value for each backend (toolkit tune).
+    if $ubs != '' and not ($ubs =~ '^\d+(,\d+)*$') { error make {msg: 'Ubatch sizes must be a comma-separated list of positive numbers'} }
+    if $fa != '' and $fa not-in [on off auto] { error make {msg: 'Flash attention must be on, off or auto'} }
+    let machine = machine-profile
     mut results = []
     for b in $backends {
         check-backend $b
@@ -616,20 +723,26 @@ export def bench [
         let targets = if $b == 'openvino' { $devices } else { ['default'] }
         for d in $targets {
             let layers = if $b in [cpu cpu-mkl] { 0 } else { $ngl }
+            let tuned = if $machine == null { {} } else { $machine.backends? | default {} | get -o $b | default {} }
+            let bubs = if $ubs != '' { $ubs } else { $tuned.ub? | default 2048 | into string }
+            let bfa = if $fa != '' { $fa } else { $tuned.fa? | default 'auto' }
             let base = {backend: $b, device: $d, variant: $variant, profile: (if $b == "openvino" { $profile } else { "default" }), cache: (if $b == "openvino" { $cache } else { "n/a" })}
             print -e $"Benchmarking ($b)/($d)"
             let row = try {
                 if not ($exe | path exists) { error make {msg: $"Missing: ($exe)"} }
-                let args = [$exe '-m' $model '-p' ($prompt | into string) '-n' ($gen | into string) '-r' ($repeats | into string) '-ngl' ($layers | into string) '-ub' ($ub | into string) '-o' 'json']
+                let args = [$exe '-m' $model '-p' ($prompt | into string) '-n' ($gen | into string) '-r' ($repeats | into string) '-ngl' ($layers | into string) '-ub' $bubs '-fa' $bfa '-o' 'json']
                 let args = if $b == 'openvino' and ($d | str contains ',') { $args ++ ['-sm' 'layer'] } else { $args }
                 let argv = backend-command $b $args
                 let cmd = $argv.0
                 let t0 = date now
                 let r = if $b == 'openvino' {
                     # Cold tests get a fresh isolated cache; never delete the user's cache.
+                    # Off means no override at all; an empty env var would be read as a literal path.
                     let folder = if $cache == 'cold' { mktemp -d } else if $cache == 'warm' { ov-cache } else { '' }
+                    let settings = if $folder == '' { ov-settings $d $profile } else {
+                        ov-settings $d $profile | upsert GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR $folder
+                    }
                     if $folder != '' { mkdir $folder }
-                    let settings = ov-settings $d $profile | upsert GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR $folder
                     let result = with-env $settings { ^$cmd ...($argv | skip 1) | complete }
                     if $cache == 'cold' { rm -rf $folder }
                     $result
@@ -637,11 +750,15 @@ export def bench [
                 let elapsed = (date now) - $t0
                 if $r.exit_code != 0 { error make {msg: ($r.stderr | str trim)} }
                 let data = $r.stdout | from json
-                let pp = $data | where n_prompt > 0 and n_gen == 0 | get avg_ts | first
-                let tg = $data | where n_gen > 0 and n_prompt == 0 | get avg_ts | first
-                $base | merge {prompt_tps: $pp, generation_tps: $tg, elapsed: ($elapsed | into string), status: 'ok', error: null}
-            } catch {|e| $base | merge {prompt_tps: null, generation_tps: null, elapsed: null, status: 'failed', error: $e.msg} }
-            $results = $results | append $row
+                let rows = $data | group-by n_ubatch | transpose ub tests | each {|g|
+                    let pp = $g.tests | where n_prompt > 0 and n_gen == 0 | get avg_ts | first
+                    let tg = $g.tests | where n_gen > 0 and n_prompt == 0 | get avg_ts | first
+                    $base | merge {ub: ($g.ub | into int), fa: $bfa, prompt_tps: $pp, generation_tps: $tg, elapsed: ($elapsed | into string), status: 'ok', error: null}
+                }
+                if ($rows | is-empty) { error make {msg: 'llama-bench returned no rows'} }
+                $rows
+            } catch {|e| [$base | merge {ub: null, fa: $bfa, prompt_tps: null, generation_tps: null, elapsed: null, status: 'failed', error: $e.msg}] }
+            $results = $results ++ $row
         }
     }
     let ranked = $results | sort-by generation_tps --reverse
